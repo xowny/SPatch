@@ -1,4 +1,5 @@
 #include "../src/VehicleCameraPolicy.h"
+#include "../src/OnFootCameraPolicy.h"
 
 #include <array>
 #include <bit>
@@ -8,6 +9,18 @@
 namespace {
 
 using namespace spatch::vehicle_camera;
+using namespace spatch::onfoot_camera;
+
+static_assert(SelectOrbitFlags(0, false, true, true, true) == 0);
+static_assert(SelectOrbitFlags(1, true, false, true, true) == 1);
+static_assert(SelectOrbitFlags(1, true, true, false, true) == 1);
+static_assert(SelectOrbitFlags(1, true, true, true, false) == 3);
+static_assert(SelectOrbitFlags(1, true, true, true, true) == 7);
+static_assert(SelectOrbitFlags(3, true, true, true, true) == 3);
+static_assert(OrbitOptionCallRva(false) == 0x003DAC42);
+static_assert(OrbitOptionCallRva(true) == 0x003DAAE2);
+static_assert(OrbitOptionGetterRva(false) == 0x004A6720);
+static_assert(OrbitOptionGetterRva(true) == 0x004A6860);
 
 static_assert(SelectAddresses(false) == AddressProfile{
     0x003C18B0,
@@ -55,6 +68,108 @@ static_assert(SelectAngularApproachSignature(false) ==
 static_assert(SelectAngularApproachSignature(true) ==
               kLatestSteamAngularApproachSignature);
 
+static_assert(kOnFootSnapGateSignature ==
+              std::array<std::uint8_t, 17>{
+                  0x45, 0x84, 0xE4, 0x74, 0x0C, 0xF3, 0x44, 0x0F,
+                  0x11, 0x9D, 0x80, 0x00, 0x00, 0x00, 0x41, 0xB6,
+                  0x01,
+              });
+static_assert(kOnFootSnapGateSignatureOffset == 3);
+static_assert(kOnFootSnapGateOriginalBytes ==
+              std::array<std::uint8_t, 2>{0x74, 0x0C});
+static_assert(kOnFootSnapGatePatchedBytes ==
+              std::array<std::uint8_t, 2>{0xEB, 0x0C});
+static_assert(SelectOnFootSnapGateRva(false) == 0x003DC971);
+static_assert(SelectOnFootSnapGateRva(true) == 0x003DC811);
+static_assert(SelectOnFootBlock3CallerReturnRva(false) == 0x003DA685);
+static_assert(SelectOnFootBlock3CallerReturnRva(true) == 0x003DA525);
+static_assert(kOnFootSnapFlagOffset == 0x18B1);
+static_assert(kOnFootBlendIntegratorOffset == 0x201C);
+static_assert(kOnFootAnchorYawOffset == 0x19B4);
+static_assert(kOnFootCamYawOffset == 0x193C);
+static_assert(kOnFootBlendWeightOffset == 0x200C);
+static_assert(kOnFootSpeedOffset == 0x1A2C);
+// Blend-chase hold (round-4 verdict + live-session adjudication): gated
+// call sites + head.
+static_assert(SelectBlendChaseRva(false) == 0x003C9FA0);
+static_assert(SelectBlendChaseRva(true) == 0x003C9E40);
+static_assert(kBlendChaseHeadSignature ==
+              std::array<std::uint8_t, 16>{0x48, 0x8B, 0xC4, 0x44, 0x88,
+                                           0x40, 0x18, 0x53, 0x55, 0x56,
+                                           0x57, 0x41, 0x54, 0x41, 0x55,
+                                           0x41});
+static_assert(IsOnFootBlendChaseGatedReturn(0x003D9F7D, false));
+static_assert(IsOnFootBlendChaseGatedReturn(0x003D9E1D, true));
+static_assert(IsOnFootBlendChaseGatedReturn(0x003DA4BC, false));
+static_assert(IsOnFootBlendChaseGatedReturn(0x003DA35C, true));
+static_assert(IsOnFootBlendChaseGatedReturn(0x003DA451, false));
+static_assert(IsOnFootBlendChaseGatedReturn(0x003DA2F1, true));
+static_assert(!IsOnFootBlendChaseGatedReturn(0x003D9EAF, false));
+static_assert(!IsOnFootBlendChaseGatedReturn(0x003BBC8A, false));
+static_assert(kOnFootBlendChaseStickDeadband == 1500.0f);
+static_assert(kOnFootLiveYawOffset == 0x19AC);
+// Speed-follow patch (W2): signature + bytes.
+static_assert(SelectOnFootSpeedFollowPatchRva(false) == 0x003DA564);
+static_assert(SelectOnFootSpeedFollowPatchRva(true) == 0x003DA404);
+static_assert(kOnFootSpeedFollowSignature ==
+              std::array<std::uint8_t, 24>{
+                  0xF3, 0x0F, 0x10, 0x8F, 0x3C, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x58, 0xC8,
+                  0xF3, 0x41, 0x0F, 0x11, 0x5F, 0x54,
+                  0xF3, 0x41, 0x0F, 0x11, 0x57, 0x58});
+static_assert(kOnFootSpeedFollowSignatureOffset == 8);
+static_assert(kOnFootSpeedFollowOriginalBytes ==
+              std::array<std::uint8_t, 4>{0xF3, 0x0F, 0x58, 0xC8});
+static_assert(kOnFootSpeedFollowPatchedBytes ==
+              std::array<std::uint8_t, 4>{0x0F, 0x1F, 0x40, 0x00});
+// Anchor-advance patch: signature + bytes.
+static_assert(SelectOnFootAnchorAdvancePatchRva(false) == 0x003DA62B);
+static_assert(SelectOnFootAnchorAdvancePatchRva(true) == 0x003DA4CB);
+static_assert(kOnFootAnchorAdvanceSignature ==
+              std::array<std::uint8_t, 46>{
+                  0xF3, 0x0F, 0x10, 0x97, 0xAC, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x10, 0x9F, 0xB0, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x10, 0x8F, 0xB4, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x58, 0xC8,
+                  0xF3, 0x0F, 0x10, 0x87, 0x98, 0x1A, 0x00, 0x00,
+                  0x0F, 0x2F, 0xC1,
+                  0x77, 0x03,
+                  0x0F, 0x28, 0xC1,
+                  0xF3, 0x0F});
+static_assert(kOnFootAnchorAdvanceSignatureOffset == 0x18);
+static_assert(kOnFootAnchorAdvanceOriginalBytes ==
+              std::array<std::uint8_t, 4>{0xF3, 0x0F, 0x58, 0xC8});
+static_assert(kOnFootAnchorAdvancePatchedBytes ==
+              std::array<std::uint8_t, 4>{0x0F, 0x1F, 0x40, 0x00});
+// W1 yaw-delta patch: signature + bytes.
+static_assert(SelectOnFootW1YawPatchRva(false) == 0x003D948A);
+static_assert(SelectOnFootW1YawPatchRva(true) == 0x003D932A);
+static_assert(kOnFootW1YawSignature ==
+              std::array<std::uint8_t, 28>{
+                  0xF3, 0x0F, 0x10, 0x97, 0x34, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x10, 0x8F, 0x38, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x10, 0x87, 0x3C, 0x19, 0x00, 0x00,
+                  0xF3, 0x0F, 0x58, 0xC7});
+static_assert(kOnFootW1YawSignatureOffset == 0x18);
+static_assert(kOnFootW1YawOriginalBytes ==
+              std::array<std::uint8_t, 4>{0xF3, 0x0F, 0x58, 0xC7});
+static_assert(kOnFootW1YawPatchedBytes ==
+              std::array<std::uint8_t, 4>{0x0F, 0x1F, 0x40, 0x00});
+// Auto-follow store patch: signature + bytes.
+static_assert(SelectOnFootAutoFollowStoreRva(false) == 0x003DA1B4);
+static_assert(SelectOnFootAutoFollowStoreRva(true) == 0x003DA054);
+static_assert(kOnFootAutoFollowStoreSignature ==
+              std::array<std::uint8_t, 22>{
+                  0xF3, 0x45, 0x0F, 0x11, 0x57, 0x54,
+                  0xF3, 0x45, 0x0F, 0x11, 0x5F, 0x58,
+                  0xF3, 0x45, 0x0F, 0x11, 0x67, 0x5C,
+                  0x49, 0x8B, 0xCF, 0xE8});
+static_assert(kOnFootAutoFollowStoreSignatureOffset == 12);
+static_assert(kOnFootAutoFollowStoreOriginalBytes ==
+              std::array<std::uint8_t, 6>{0xF3, 0x45, 0x0F, 0x11, 0x67, 0x5C});
+static_assert(kOnFootAutoFollowStorePatchedBytes ==
+              std::array<std::uint8_t, 6>{0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00});
+
 static_assert(kSubjectOffset == 0xB30);
 static_assert(kAlternateLookFlagOffset == 0x380);
 static_assert(kPhysicsMoverOffset == 0x1A8);
@@ -78,6 +193,132 @@ static_assert(kParameterSlotOffsets ==
                   0x370, 0x378, 0x380, 0x388, 0x390, 0x398, 0x3A0,
                   0x3A8, 0x3B0, 0x3B8, 0x3C0, 0x3C8, 0x3D0,
               });
+
+static_assert(!NeedsVehicleCameraCoreHooks({}));
+static_assert(NeedsVehicleCameraCoreHooks(
+    CameraFeatureRequests{.driving_swear_lines = true}),
+    "driving voice alone requires the chase update and setter hooks");
+static_assert(!NeedsGtaIvAngularApproachHook(
+    CameraFeatureRequests{.driving_swear_lines = true}),
+    "driving voice must not request camera recenter mutation");
+// The pursuit-camera suppression only swaps the selected parameter block, so it
+// needs the parameter selector/setter hooks but no recenter mutation.
+static_assert(NeedsVehicleCameraCoreHooks(
+    CameraFeatureRequests{.disable_pursuit_camera = true}),
+    "pursuit camera suppression requires the chase parameter hooks");
+static_assert(!NeedsGtaIvAngularApproachHook(
+    CameraFeatureRequests{.disable_pursuit_camera = true}),
+    "pursuit camera suppression must not request camera recenter mutation");
+static_assert(NeedsVehicleCameraCoreHooks({true, false, false}));
+static_assert(NeedsVehicleCameraCoreHooks({false, true, false}));
+static_assert(NeedsVehicleCameraCoreHooks({false, false, true}));
+static_assert(!NeedsGtaIvAngularApproachHook({false, false, true}));
+static_assert(NeedsGtaIvAngularApproachHook({true, false, true}));
+static_assert(NeedsGtaIvAngularApproachHook({false, true, false}));
+// The EXPERIMENTAL on-foot hold shares the angular-approach hook, so it
+// requests it like the vehicle autocenter flag does.
+static_assert(NeedsGtaIvAngularApproachHook({false, false, false, true}));
+static_assert(NeedsVehicleCameraCoreHooks({false, false, false, true}));
+static_assert(!NeedsVehicleCameraCoreHooks({false, false, false, false}));
+static_assert(NeedsGtaIvAngularApproachHook({false, false, true, true}));
+
+static_assert(IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+}));
+static_assert(IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadFlee,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadRace,
+}));
+static_assert(IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::Motorcycle,
+    DriverSideTargetProfile::MotorcycleDriveBlock,
+}));
+static_assert(IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::Motorcycle,
+    DriverSideTargetProfile::MotorcycleFlee,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    false,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    false,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    false,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::Boat,
+    DriverSideTargetProfile::RoadDrive,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::None,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+    true,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+    false,
+    true,
+}));
+static_assert(!IsGtaVSpeedShakeEligible(GtaVSpeedShakeEligibility{
+    true,
+    true,
+    true,
+    VehicleClass::CarPhysicsMover,
+    DriverSideTargetProfile::RoadDrive,
+    false,
+    false,
+    true,
+}));
 static_assert(kParameterBlockSize == 0x140);
 static_assert(kTransitionSourceParametersOffset == 0xBE8);
 static_assert(kTransitionSourceWeightOffset == 0xD28);
@@ -95,6 +336,8 @@ static_assert(ShouldHoldGtaIvManualYaw(0.5f, 5.0f, false));
 static_assert(ShouldHoldGtaIvManualYaw(0.0f, 0.5f, false));
 static_assert(!ShouldHoldGtaIvManualYaw(0.0f, 1.0f, false));
 static_assert(!ShouldHoldGtaIvManualYaw(0.5f, 0.5f, true));
+static_assert(ShouldHoldGtaIvManualYaw(0.0f, 5.0f, false, true));
+static_assert(!ShouldHoldGtaIvManualYaw(0.0f, 5.0f, true, true));
 static_assert(ResolveGtaIvManualYawRecenterRate(2.0f) == 1.3f);
 static_assert(!IsPhysicsMoverReversing(0));
 static_assert(IsPhysicsMoverReversing(kPhysicsMoverInReverseFlag));
@@ -132,6 +375,13 @@ constexpr bool ManualPitchRecentersOnlyAfterDelay() {
            after_delay.angle_radians > 0.19f;
 }
 static_assert(ManualPitchRecentersOnlyAfterDelay());
+constexpr bool ManualPitchHoldsWhenRecenterDisabled() {
+    const ManualPitchState next = StepGtaIvManualPitch(
+        ManualPitchState{0.2f, 5.0f, true},
+        ManualPitchFrameInput{0.02f, 0.0f, true});
+    return next.angle_radians == 0.2f;
+}
+static_assert(ManualPitchHoldsWhenRecenterDisabled());
 static_assert(kDriverSideLateralParameterOffsets ==
               std::array<std::size_t, 6>{
                   0x84, 0x94, 0xA4, 0xB4, 0xC4, 0xD4,
@@ -192,10 +442,13 @@ constexpr BaseDriveBranchInputs kBaseDriveBranch{
     true,
     true,
     false,
+    0,
     false,
     false,
 };
 static_assert(IsBaseDriveBranchSelected(kBaseDriveBranch));
+static_assert(ResolveBaseSelectorBranch(kBaseDriveBranch) ==
+              BaseSelectorBranch::Drive);
 constexpr BaseDriveBranchInputs WithFleeActive(bool active) {
     BaseDriveBranchInputs value = kBaseDriveBranch;
     value.flee_active = active;
@@ -216,6 +469,11 @@ constexpr BaseDriveBranchInputs WithHijackObject(bool present) {
     value.hijack_object_present = present;
     return value;
 }
+constexpr BaseDriveBranchInputs WithHijackMode(std::uint32_t mode) {
+    BaseDriveBranchInputs value = WithHijackObject(true);
+    value.hijack_object_mode = mode;
+    return value;
+}
 constexpr BaseDriveBranchInputs WithRaceState(bool object_present,
                                                bool state_present) {
     BaseDriveBranchInputs value = kBaseDriveBranch;
@@ -224,10 +482,18 @@ constexpr BaseDriveBranchInputs WithRaceState(bool object_present,
     return value;
 }
 static_assert(!IsBaseDriveBranchSelected(WithFleeActive(true)));
+static_assert(ResolveBaseSelectorBranch(WithFleeActive(true)) ==
+              BaseSelectorBranch::Flee);
 static_assert(!IsBaseDriveBranchSelected(WithDriveObject(false)));
 static_assert(!IsBaseDriveBranchSelected(WithDriveObjectState(false)));
 static_assert(!IsBaseDriveBranchSelected(WithHijackObject(true)));
 static_assert(!IsBaseDriveBranchSelected(WithRaceState(true, true)));
+static_assert(ResolveBaseSelectorBranch(WithHijackObject(true)) ==
+              BaseSelectorBranch::HijackFront);
+static_assert(ResolveBaseSelectorBranch(WithHijackMode(6)) ==
+              BaseSelectorBranch::Race);
+static_assert(ResolveBaseSelectorBranch(WithRaceState(true, true)) ==
+              BaseSelectorBranch::Race);
 static_assert(IsBaseDriveBranchSelected(WithRaceState(true, false)));
 static_assert(IsBaseDriveBranchSelected(WithRaceState(false, false)));
 
@@ -273,67 +539,98 @@ static_assert(ClassifyDriverSideTargetProfile(
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) == DriverSideTargetProfile::RoadDrive);
+                  BaseSelectorBranch::Drive) ==
+              DriverSideTargetProfile::RoadDrive);
 static_assert(ClassifyDriverSideTargetProfileFromMatchMask(
                   VehicleClass::CarPhysicsMover,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kDriveParametersSlotMask,
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) == DriverSideTargetProfile::RoadDrive);
+                  BaseSelectorBranch::Drive) ==
+              DriverSideTargetProfile::RoadDrive);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::CarPhysicsMover,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  false) == DriverSideTargetProfile::None);
+                  BaseSelectorBranch::HijackFront) ==
+              DriverSideTargetProfile::None);
 static_assert(ClassifyDriverSideTargetProfileFromMatchMask(
                   VehicleClass::CarPhysicsMover,
                   kUniqueCameraSlots[kFleeParametersSlotIndex],
                   kDriveParametersSlotMask,
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) == DriverSideTargetProfile::None);
+                  BaseSelectorBranch::Drive) ==
+              DriverSideTargetProfile::None);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::CarPhysicsMover,
                   kUniqueCameraSlots[kFleeParametersSlotIndex],
                   kUniqueCameraSlots,
                   kFleeIdentity,
-                  false) == DriverSideTargetProfile::RoadFlee);
+                  BaseSelectorBranch::Flee) ==
+              DriverSideTargetProfile::RoadFlee);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::CarPhysicsMover,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   ParameterIdentity{0x20000, 0x30000, kFleeContext},
-                  true) ==
+                  BaseSelectorBranch::Drive) ==
               DriverSideTargetProfile::None);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::CarPhysicsMover,
                   kUniqueCameraSlots[kFleeParametersSlotIndex],
                   kUniqueCameraSlots,
                   ParameterIdentity{0, 0x31000, kFleeContext},
-                  false) ==
+                  BaseSelectorBranch::Flee) ==
               DriverSideTargetProfile::None);
-constexpr bool AliasedRoadDriveIsAcceptedOnlyForDriveBranch() {
+constexpr bool AliasedRoadDriveAndRaceFollowExactSelectorBranch() {
     auto slots = kUniqueCameraSlots;
     slots[kRaceParametersSlotIndex] = slots[kDriveParametersSlotIndex];
-    slots[kHijackFrontParametersSlotIndex] =
-        slots[kDriveParametersSlotIndex];
     return
         ClassifyDriverSideTargetProfile(
             VehicleClass::CarPhysicsMover,
             slots[kDriveParametersSlotIndex],
             slots,
             kDriveIdentity,
-            true) == DriverSideTargetProfile::RoadDrive &&
+            BaseSelectorBranch::Drive) == DriverSideTargetProfile::RoadDrive &&
+        ClassifyDriverSideTargetProfile(
+            VehicleClass::CarPhysicsMover,
+            slots[kRaceParametersSlotIndex],
+            slots,
+            kDriveIdentity,
+            BaseSelectorBranch::Race) == DriverSideTargetProfile::RoadRace &&
         ClassifyDriverSideTargetProfile(
             VehicleClass::CarPhysicsMover,
             slots[kDriveParametersSlotIndex],
             slots,
             kDriveIdentity,
-            false) == DriverSideTargetProfile::None;
+            BaseSelectorBranch::HijackFront) == DriverSideTargetProfile::None;
 }
-static_assert(AliasedRoadDriveIsAcceptedOnlyForDriveBranch());
+static_assert(AliasedRoadDriveAndRaceFollowExactSelectorBranch());
+constexpr bool RoadRaceRejectsUncapturedAliasAndWrongBranch() {
+    auto slots = kUniqueCameraSlots;
+    slots[kRaceParametersSlotIndex] = slots[kDriveParametersSlotIndex];
+    const auto target = slots[kRaceParametersSlotIndex];
+    const bool wrong_branch =
+        ClassifyDriverSideTargetProfile(
+            VehicleClass::CarPhysicsMover,
+            target,
+            slots,
+            kDriveIdentity,
+            BaseSelectorBranch::HijackFront) == DriverSideTargetProfile::None;
+    slots[kHijackFrontParametersSlotIndex] = target;
+    const bool extra_alias =
+        ClassifyDriverSideTargetProfile(
+            VehicleClass::CarPhysicsMover,
+            target,
+            slots,
+            kDriveIdentity,
+            BaseSelectorBranch::Race) == DriverSideTargetProfile::None;
+    return wrong_branch && extra_alias;
+}
+static_assert(RoadRaceRejectsUncapturedAliasAndWrongBranch());
 constexpr bool AliasedRoadFleeIsRejected() {
     auto slots = kUniqueCameraSlots;
     slots[kAimParametersSlotIndex] = slots[kFleeParametersSlotIndex];
@@ -342,7 +639,7 @@ constexpr bool AliasedRoadFleeIsRejected() {
                slots[kFleeParametersSlotIndex],
                slots,
                kFleeIdentity,
-               false) == DriverSideTargetProfile::None;
+               BaseSelectorBranch::Flee) == DriverSideTargetProfile::None;
 }
 static_assert(AliasedRoadFleeIsRejected());
 constexpr bool RoadDriveWithUnknownAliasIsRejected() {
@@ -353,7 +650,7 @@ constexpr bool RoadDriveWithUnknownAliasIsRejected() {
                slots[kDriveParametersSlotIndex],
                slots,
                kDriveIdentity,
-               true) == DriverSideTargetProfile::None;
+               BaseSelectorBranch::Drive) == DriverSideTargetProfile::None;
 }
 static_assert(RoadDriveWithUnknownAliasIsRejected());
 
@@ -362,14 +659,33 @@ static_assert(ClassifyDriverSideTargetProfile(
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) ==
+                  BaseSelectorBranch::Drive) ==
               DriverSideTargetProfile::MotorcycleDriveBlock);
+static_assert(ClassifyDriverSideTargetProfile(
+                  VehicleClass::Motorcycle,
+                  kUniqueCameraSlots[kFleeParametersSlotIndex],
+                  kUniqueCameraSlots,
+                  kFleeIdentity,
+                  BaseSelectorBranch::Flee) ==
+              DriverSideTargetProfile::MotorcycleFlee);
+constexpr bool AliasedMotorcycleFleeIsRejected() {
+    auto slots = kUniqueCameraSlots;
+    slots[kAimParametersSlotIndex] = slots[kFleeParametersSlotIndex];
+    return ClassifyDriverSideTargetProfile(
+               VehicleClass::Motorcycle,
+               slots[kFleeParametersSlotIndex],
+               slots,
+               kFleeIdentity,
+               BaseSelectorBranch::Flee) == DriverSideTargetProfile::None;
+}
+static_assert(AliasedMotorcycleFleeIsRejected());
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::Motorcycle,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  false) == DriverSideTargetProfile::None);
+                  BaseSelectorBranch::HijackFront) ==
+              DriverSideTargetProfile::None);
 constexpr bool BikeDriveHijackFrontAliasIsAccepted() {
     auto slots = kUniqueCameraSlots;
     slots[kHijackFrontParametersSlotIndex] =
@@ -379,7 +695,7 @@ constexpr bool BikeDriveHijackFrontAliasIsAccepted() {
                slots[kDriveParametersSlotIndex],
                slots,
                kDriveIdentity,
-               true) ==
+               BaseSelectorBranch::Drive) ==
            DriverSideTargetProfile::MotorcycleDriveBlock;
 }
 static_assert(BikeDriveHijackFrontAliasIsAccepted());
@@ -391,7 +707,7 @@ constexpr bool ScooterRaceDriveAliasIsAccepted() {
                slots[kDriveParametersSlotIndex],
                slots,
                kDriveIdentity,
-               true) ==
+               BaseSelectorBranch::Drive) ==
            DriverSideTargetProfile::MotorcycleDriveBlock;
 }
 static_assert(ScooterRaceDriveAliasIsAccepted());
@@ -405,7 +721,7 @@ constexpr bool BikeDriveWithAllAllowedAliasesIsAccepted() {
                slots[kDriveParametersSlotIndex],
                slots,
                kDriveIdentity,
-               true) ==
+               BaseSelectorBranch::Drive) ==
            DriverSideTargetProfile::MotorcycleDriveBlock;
 }
 static_assert(BikeDriveWithAllAllowedAliasesIsAccepted());
@@ -417,7 +733,7 @@ constexpr bool BikeDriveWithUnknownAliasIsRejected() {
                slots[kDriveParametersSlotIndex],
                slots,
                kDriveIdentity,
-               true) == DriverSideTargetProfile::None;
+               BaseSelectorBranch::Drive) == DriverSideTargetProfile::None;
 }
 static_assert(BikeDriveWithUnknownAliasIsRejected());
 static_assert(ClassifyDriverSideTargetProfile(
@@ -425,26 +741,26 @@ static_assert(ClassifyDriverSideTargetProfile(
                   kUniqueCameraSlots[kRaceParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) == DriverSideTargetProfile::None);
+                  BaseSelectorBranch::Race) == DriverSideTargetProfile::None);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::Motorcycle,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   ParameterIdentity{0x20000, 0x30000, kFleeContext},
-                  true) ==
+                  BaseSelectorBranch::Drive) ==
               DriverSideTargetProfile::None);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::Boat,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) == DriverSideTargetProfile::None);
+                  BaseSelectorBranch::Drive) == DriverSideTargetProfile::None);
 static_assert(ClassifyDriverSideTargetProfile(
                   VehicleClass::Unknown,
                   kUniqueCameraSlots[kDriveParametersSlotIndex],
                   kUniqueCameraSlots,
                   kDriveIdentity,
-                  true) == DriverSideTargetProfile::None);
+                  BaseSelectorBranch::Drive) == DriverSideTargetProfile::None);
 
 constexpr DriverSideEligibility kEligibleRoadCar{
     true,
@@ -522,6 +838,12 @@ constexpr DriverSideEligibility MakeEligibleRoad(bool car_enabled,
 }
 static_assert(ShouldApplyDriverSideOffset(MakeEligibleRoad(true, false)));
 static_assert(ShouldApplyDriverSideOffset(MakeEligibleRoad(true, true)));
+constexpr bool CarOptionEnablesCapturedRoadRace() {
+    DriverSideEligibility value = MakeEligibleRoad(true, false);
+    value.target_profile = DriverSideTargetProfile::RoadRace;
+    return ShouldApplyDriverSideOffset(value);
+}
+static_assert(CarOptionEnablesCapturedRoadRace());
 static_assert(!ShouldApplyDriverSideOffset(MakeEligibleRoad(false, false)));
 static_assert(!ShouldApplyDriverSideOffset(MakeEligibleRoad(false, true)));
 constexpr bool BikeOnlyDoesNotEnableRoadFlee() {
@@ -550,6 +872,18 @@ static_assert(!ShouldApplyDriverSideOffset(
     WithVehicleClass(VehicleClass::Motorcycle)));
 static_assert(!ShouldApplyDriverSideOffset(WithTargetProfile(
     DriverSideTargetProfile::MotorcycleDriveBlock)));
+constexpr bool BikeOnlyEnablesMotorcycleFlee() {
+    DriverSideEligibility value = MakeEligibleBike(false, true);
+    value.target_profile = DriverSideTargetProfile::MotorcycleFlee;
+    return ShouldApplyDriverSideOffset(value);
+}
+static_assert(BikeOnlyEnablesMotorcycleFlee());
+constexpr bool CarOnlyDoesNotEnableMotorcycleFlee() {
+    DriverSideEligibility value = MakeEligibleBike(true, false);
+    value.target_profile = DriverSideTargetProfile::MotorcycleFlee;
+    return !ShouldApplyDriverSideOffset(value);
+}
+static_assert(CarOnlyDoesNotEnableMotorcycleFlee());
 constexpr bool MotorcycleRoadProfileIsRejected() {
     DriverSideEligibility value = MakeEligibleBike(false, true);
     value.target_profile = DriverSideTargetProfile::RoadDrive;
@@ -591,6 +925,14 @@ constexpr bool MotorcycleTransitionUsesTargetShare() {
     return ResolveDriverSideBlendFactor(value) == 0.25f;
 }
 static_assert(MotorcycleTransitionUsesTargetShare());
+constexpr bool MotorcycleFleeTransitionUsesTargetShare() {
+    DriverSideEligibility value = MakeEligibleBike(false, true);
+    value.target_profile = DriverSideTargetProfile::MotorcycleFlee;
+    value.selected_parameters = 0x3000;
+    value.transition_source_weight = 0.75f;
+    return ResolveDriverSideBlendFactor(value) == 0.25f;
+}
+static_assert(MotorcycleFleeTransitionUsesTargetShare());
 constexpr bool PositiveWeightWithCanonicalPointerIsRejected() {
     DriverSideEligibility value = kEligibleRoadCar;
     value.transition_source_weight = 0.25f;
@@ -711,6 +1053,11 @@ constexpr bool InvalidCameraDeltaIsAtomic() {
            block == original;
 }
 static_assert(InvalidCameraDeltaIsAtomic());
+
+static_assert(kFollowContextYawRestrictOffset == 0x1F24);
+static_assert(kFollowContextYawMaxOffset == 0x1F30);
+static_assert(kFollowExplicitYawRestrictOffset == 0x2030);
+static_assert(kFollowExplicitYawRateOffset == 0x203C);
 
 constexpr bool ParameterSetterAdapterCallsOnce(bool apply_offset) {
     ParameterBlock block = MakeCameraParameterBlock();

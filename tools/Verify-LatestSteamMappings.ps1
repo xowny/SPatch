@@ -4,13 +4,17 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $Executable,
 
-    [string] $SourceRoot = (Split-Path -Parent $PSScriptRoot),
+    [string] $SourceRoot = '',
 
     [string] $OutputPath = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$scriptPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+    $SourceRoot = Split-Path -Parent (Split-Path -Parent $scriptPath)
+}
 
 function Get-FileSha256([string] $Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToUpperInvariant()
@@ -192,6 +196,7 @@ $hookSites = @(
     @('average_window_initialize', 'Hooks', 'kLatestSteamAverageWindowInitializeRva', 'Hooks', 'kAverageWindowInitializeSignature'),
     @('material_on_load', 'Hooks', 'kLatestSteamMaterialOnLoadRva', 'Hooks', 'kMaterialOnLoadSignature'),
     @('ui_is_game_paused', 'Hooks', 'kLatestSteamUiIsGamePausedRva', 'Hooks', 'kUiIsGamePausedSignature'),
+    @('is_character_in_vehicle', 'Hooks', 'kLatestSteamIsCharacterInVehicleRva', 'Hooks', 'kLatestIsCharacterInVehicleSignature'),
     @('pc_file_read', 'Hooks', 'kLatestSteamPcFileReadRva', 'Hooks', 'kPcFileReadSignature'),
     @('pc_file_seek', 'Hooks', 'kLatestSteamPcFileSeekRva', 'Hooks', 'kPcFileSeekSignature'),
     @('pc_file_tell', 'Hooks', 'kLatestSteamPcFileTellRva', 'Hooks', 'kPcFileTellAndSizeSignature'),
@@ -234,7 +239,6 @@ $engineSites = @(
     @('contact_overflow', 'kLatestContactImageFormatCallRva', 'kLatestContactImageFormatCall'),
     @('benchmark_vram', 'kLatestBenchmarkVramReadRva', 'kLatestTruncatedBenchmarkVramRead'),
     @('vram_pool_lock', 'kLatestVramPoolFinalValidationCallRva', 'kLatestVramPoolFinalValidationCall'),
-    @('character_surface', 'kLatestCharacterSurfaceCopyCallRva', 'kLatestCharacterSurfaceCopyCall'),
     @('loaded_chunk_error', 'kLatestLoadedChunkErrorLogCallRva', 'kLatestLoadedChunkErrorLogCall'),
     @('loaded_chunk_file_error', 'kLatestLoadedChunkFileErrorLogCallRva', 'kLatestLoadedChunkFileErrorLogCall'),
     @('loaded_chunk_file_size', 'kLatestLoadedChunkFileSizeCleanupCallRva', 'kLatestLoadedChunkFileSizeCleanupCall'),
@@ -433,7 +437,6 @@ $sourceResults = @(
         }
     })
 
-$scriptPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)
 $resolvedOutputPath = if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     ''
 } else {

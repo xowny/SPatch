@@ -47,6 +47,14 @@ constexpr std::uintptr_t kLegacyIoCreateThreadCallRva = 0x00AA8494;
 constexpr std::uintptr_t kLatestIoCreateThreadCallRva = 0x00AA8594;
 constexpr std::uintptr_t kLegacyBankManagerCreateThreadCallRva = 0x00A610D2;
 constexpr std::uintptr_t kLatestBankManagerCreateThreadCallRva = 0x00A60FA2;
+// Doc-295/296: the boot connectivity probe at 0x00A37040 calls
+// InternetOpenUrlA against the retired orangelotushd.os.eidos.com service.
+// Its single import call site redirects to a fail-fast stub; the rest of
+// the stock function (including its manager construction side effects,
+// doc 299) keeps running unchanged.
+constexpr std::uintptr_t kLegacyOnlineProbeOpenUrlCallRva = 0x00A37095;
+constexpr std::array<std::uint8_t, 6> kLegacyOnlineProbeOpenUrlCall{
+    0xFF, 0x15, 0x95, 0x48, 0xBF, 0x00};
 constexpr std::uintptr_t kBankShutdownFenceCreateEventCallRva = 0x00A5CCBE;
 constexpr std::uintptr_t kLegacyWwiseBlockingCompletionRva = 0x00AA85B0;
 constexpr std::uintptr_t kLatestWwiseBlockingCompletionRva = 0x00AA86B0;
@@ -76,8 +84,6 @@ constexpr std::uintptr_t kLegacyVramPoolFinalValidationCallRva = 0x0016E33D;
 constexpr std::uintptr_t kLatestVramPoolFinalValidationCallRva = 0x0016E38D;
 constexpr std::uintptr_t kLegacyVramPoolValidationFunctionRva = 0x001676D0;
 constexpr std::uintptr_t kLatestVramPoolValidationFunctionRva = 0x00167700;
-constexpr std::uintptr_t kLegacyCharacterSurfaceCopyCallRva = 0x000039CC;
-constexpr std::uintptr_t kLatestCharacterSurfaceCopyCallRva = 0x00003ADC;
 constexpr std::uintptr_t kLegacyLoadedChunkErrorLogCallRva = 0x0017B388;
 constexpr std::uintptr_t kLatestLoadedChunkErrorLogCallRva = 0x0017B408;
 constexpr std::uintptr_t kLegacyLoadedChunkFileErrorLogCallRva = 0x0017B562;
@@ -309,16 +315,6 @@ constexpr std::array<std::uint8_t, 5> kLegacyVramPoolFinalValidationCall{
     0xE8, 0x8E, 0x93, 0xFF, 0xFF};
 constexpr std::array<std::uint8_t, 5> kLatestVramPoolFinalValidationCall{
     0xE8, 0x6E, 0x93, 0xFF, 0xFF};
-// CharacterLook still produces wetness and sweat at floats 9/10 (+0x24/+0x28)
-// of its 64-byte render block. The original material consumer reads the
-// wetness value from float 14 (+0x38), while DE leaves the adjacent +0x3C
-// per-draw slot occupied by an unrelated material value. Redirect only this
-// verified staging copy and mirror wetness after copying; sweat is applied at
-// the CharacterLook component and must never clobber the unrelated slot.
-constexpr std::array<std::uint8_t, 5> kLegacyCharacterSurfaceCopyCall{
-    0xE8, 0x3F, 0x69, 0xA3, 0x00};
-constexpr std::array<std::uint8_t, 5> kLatestCharacterSurfaceCopyCall{
-    0xE8, 0xAF, 0x67, 0xA3, 0x00};
 // Async resource callbacks already release their waiting load tables, but a
 // read/decompression error leaves the resource in LOADING forever. The file-
 // size callback is worse: after releasing the same waiters it frees the object
@@ -396,15 +392,6 @@ struct VramCapacityRelay {
     bool ready = false;
 };
 
-struct CharacterSurfaceRelay {
-    std::uint8_t* page = nullptr;
-    std::uintptr_t entry = 0;
-    std::uintptr_t module_base = 0;
-    bool latest_steam = false;
-    bool bridge_wetness = false;
-    bool ready = false;
-};
-
 struct ResourceFailureRelay {
     std::uint8_t* page = nullptr;
     std::uintptr_t loaded_chunk_error = 0;
@@ -458,9 +445,10 @@ bool g_file_timestamp_open_mode_resolved = false;
 bool g_audio_file_open_resolved = false;
 bool g_file_size_resolved = false;
 bool g_contact_list_overflow_resolved = false;
+bool g_qfile_ready_sleep_yield_resolved = false;
+bool g_combat_list_selection_resolved = false;
 bool g_vram_capacity_resolved = false;
 bool g_vram_pool_lock_resolved = false;
-bool g_character_surface_resolved = false;
 bool g_raw_mouse_input_resolved = false;
 bool g_camera_smoothing_resolved = false;
 bool g_controller_deadzone_resolved = false;
@@ -481,7 +469,6 @@ std::atomic<HANDLE> g_bank_shutdown_fence_event_reserve{nullptr};
 // exit. There are only two supported executable builds.
 std::array<VramUnlockRelay, 2> g_vram_unlock_relays{};
 std::array<VramCapacityRelay, 2> g_vram_capacity_relays{};
-std::array<CharacterSurfaceRelay, 8> g_character_surface_relays{};
 std::array<ResourceFailureRelay, 8> g_resource_failure_relays{};
 
 constexpr std::uint32_t kFeatureSphericalReflection = 1u << 0;
@@ -496,12 +483,13 @@ constexpr std::uint32_t kFeatureAudioFileOpen = 1u << 8;
 constexpr std::uint32_t kFeatureFileSize = 1u << 9;
 constexpr std::uint32_t kFeatureVramPoolLock = 1u << 10;
 constexpr std::uint32_t kFeatureVramCapacity = 1u << 11;
-constexpr std::uint32_t kFeatureCharacterSurface = 1u << 12;
 constexpr std::uint32_t kFeatureRawMouseInput = 1u << 13;
 constexpr std::uint32_t kFeatureCameraSmoothing = 1u << 14;
 constexpr std::uint32_t kFeatureControllerDeadzone = 1u << 15;
 constexpr std::uint32_t kFeatureResourceFailureRecovery = 1u << 16;
 constexpr std::uint32_t kFeatureContactListOverflow = 1u << 17;
+constexpr std::uint32_t kFeatureQFileReadySleepYield = 1u << 18;
+constexpr std::uint32_t kFeatureCombatListSelection = 1u << 19;
 
 struct WindowSearchState {
     DWORD process_id = 0;
@@ -1172,71 +1160,6 @@ std::optional<std::uintptr_t> BuildVramCapacityRelay(std::uintptr_t module_base,
 
     *free_slot = VramCapacityRelay{page, reinterpret_cast<std::uintptr_t>(page),
                                    module_base, latest_steam_layout, true};
-    return free_slot->entry;
-}
-
-std::optional<std::uintptr_t> BuildCharacterSurfaceRelay(
-    std::uintptr_t module_base,
-    bool latest_steam_layout,
-    bool bridge_wetness) {
-    for (const CharacterSurfaceRelay& relay : g_character_surface_relays) {
-        if (relay.ready && relay.module_base == module_base &&
-            relay.latest_steam == latest_steam_layout &&
-            relay.bridge_wetness == bridge_wetness) {
-            return relay.entry;
-        }
-    }
-
-    CharacterSurfaceRelay* free_slot = nullptr;
-    for (CharacterSurfaceRelay& relay : g_character_surface_relays) {
-        if (!relay.ready) {
-            free_slot = &relay;
-            break;
-        }
-    }
-    if (free_slot == nullptr) {
-        return std::nullopt;
-    }
-
-    std::uint8_t* const page = AllocateRelayPageNear(module_base);
-    if (page == nullptr) {
-        return std::nullopt;
-    }
-
-    // This replaces one verified memcpy(destination, source, 0x40) call. XMM0
-    // through XMM3 are volatile in the Windows x64 ABI, and the caller does
-    // not consume the other volatile arguments after the call.
-    std::array<std::uint8_t, 40> relay_bytes{
-        0x0F, 0x10, 0x02,                    // movups xmm0, [rdx]
-        0x0F, 0x10, 0x4A, 0x10,              // movups xmm1, [rdx+10h]
-        0x0F, 0x10, 0x52, 0x20,              // movups xmm2, [rdx+20h]
-        0x0F, 0x10, 0x5A, 0x30,              // movups xmm3, [rdx+30h]
-        0x0F, 0x11, 0x01,                    // movups [rcx], xmm0
-        0x0F, 0x11, 0x49, 0x10,              // movups [rcx+10h], xmm1
-        0x0F, 0x11, 0x51, 0x20,              // movups [rcx+20h], xmm2
-        0x0F, 0x11, 0x59, 0x30,              // movups [rcx+30h], xmm3
-        0x90, 0x90, 0x90, 0x90, 0x90, 0x90,  // optional wetness bridge
-        0x48, 0x8B, 0xC1,                    // mov rax, rcx
-        0xC3};                               // ret
-    constexpr std::array<std::uint8_t, 6> wetness_bridge{
-        0x8B, 0x41, 0x24, 0x89, 0x41, 0x38};  // [rcx+24h] -> [rcx+38h]
-    if (bridge_wetness) {
-        std::copy(wetness_bridge.begin(), wetness_bridge.end(),
-                  relay_bytes.begin() + 30);
-    }
-    std::memcpy(page, relay_bytes.data(), relay_bytes.size());
-
-    DWORD old_protection = 0;
-    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old_protection) ||
-        !FlushInstructionCache(GetCurrentProcess(), page, relay_bytes.size())) {
-        VirtualFree(page, 0, MEM_RELEASE);
-        return std::nullopt;
-    }
-
-    *free_slot = CharacterSurfaceRelay{
-        page,           reinterpret_cast<std::uintptr_t>(page),
-        module_base,    latest_steam_layout,
-        bridge_wetness, true};
     return free_slot->entry;
 }
 
@@ -2089,42 +2012,6 @@ bool ApplyVramCapacityReporting(std::uintptr_t module_base,
                                    *replacement);
 }
 
-bool ApplyCharacterSurfaceBridge(std::uintptr_t module_base,
-                                 bool latest_steam_layout,
-                                 bool bridge_wetness) {
-    const std::uintptr_t call_site =
-        module_base + (latest_steam_layout
-                           ? kLatestCharacterSurfaceCopyCallRva
-                           : kLegacyCharacterSurfaceCopyCallRva);
-    const auto relay = BuildCharacterSurfaceRelay(
-        module_base, latest_steam_layout, bridge_wetness);
-    if (!relay.has_value()) {
-        log::Warn(
-            "engine_patch group=character_surface disabled=1 "
-            "reason=relay_unavailable");
-        return false;
-    }
-    const auto replacement = MakeRelativeCall<5>(call_site, *relay);
-    if (!replacement.has_value()) {
-        log::Warn(
-            "engine_patch group=character_surface disabled=1 "
-            "reason=relay_out_of_range");
-        return false;
-    }
-
-    const auto& expected = latest_steam_layout
-                               ? kLatestCharacterSurfaceCopyCall
-                               : kLegacyCharacterSurfaceCopyCall;
-    if (!IsPatchable(call_site, expected, *replacement)) {
-        log::Warn(
-            "engine_patch group=character_surface disabled=1 "
-            "reason=callsite_mismatch");
-        return false;
-    }
-    return ApplyTransactionalPatch("character_surface_render_bridge", call_site,
-                                   expected, *replacement);
-}
-
 bool ApplyResourceFailureRecovery(std::uintptr_t module_base,
                                   bool latest_steam_layout) {
     ResourceFailureRelay* const relays =
@@ -2355,6 +2242,474 @@ bool ApplyForceAnisotropicFiltering(std::uintptr_t module_base,
            result == runtime_patch::ApplyResult::AlreadyApplied;
 }
 
+// ---------------------------------------------------------------------------
+// THREAD-01: QFileReady Sleep(0) spin -> Sleep(1) timed wait.
+//
+// FUN_14018ca00 (QFileReady) polls dword [QFile+0x88] in a Sleep(0) loop
+// while an async operation is in flight, burning a core. The module's other
+// three Sleep sites all pass 1 and no kernel event exists on this path (a
+// full external-call scan of the qfile module found only critical
+// sections), so the engine's own convention is the correct wait. The same
+// bytes execute on the engine path (nine engine callers) and on SPatch's
+// own ReadAt/WriteAt path.
+constexpr std::uintptr_t kLegacyQFileReadySpinRegionRva = 0x18CA6B;
+constexpr std::uintptr_t kLegacyQFileReadySpinArgRva = 0x18CA76;
+constexpr std::uintptr_t kLegacyQFileReadySpinBackEdgeRva = 0x18CA86;
+constexpr std::array<std::uint8_t, 29> kQFileReadySpinRegion{
+    0x8B, 0x81, 0x88, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x01, 0x75, 0x12,
+    0x33, 0xC9, 0xE8, 0x43, 0xDA, 0x8A, 0x00, 0x8B, 0x8B, 0x88, 0x00,
+    0x00, 0x00, 0x83, 0xF9, 0x01, 0x74, 0xEE};
+
+// Latest-Steam layout (GoG exe shares it; 39-byte glue diff only). Sites
+// remapped 2026-10-30 by paired lockstep disassembly.
+constexpr std::uintptr_t kLatestQFileReadySpinRegionRva = 0x18CB1B;
+constexpr std::uintptr_t kLatestQFileReadySpinArgRva = 0x18CB26;
+constexpr std::uintptr_t kLatestQFileReadySpinBackEdgeRva = 0x18CB36;
+// Same 29 bytes except the Sleep call rel32 (bytes 14-15), which moved
+// with the callee: 43 DA -> 13 D9.
+constexpr std::array<std::uint8_t, 29> kLatestQFileReadySpinRegion{
+    0x8B, 0x81, 0x88, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x01, 0x75, 0x12,
+    0x33, 0xC9, 0xE8, 0x13, 0xD9, 0x8A, 0x00, 0x8B, 0x8B, 0x88, 0x00,
+    0x00, 0x00, 0x83, 0xF9, 0x01, 0x74, 0xEE};
+
+bool ApplyQFileReadySleepYield(std::uintptr_t module_base,
+                               bool latest_steam_layout) {
+    if (module_base == 0) {
+        return false;
+    }
+    const std::uintptr_t region_rva =
+        latest_steam_layout ? kLatestQFileReadySpinRegionRva
+                            : kLegacyQFileReadySpinRegionRva;
+    const std::uintptr_t arg_rva =
+        latest_steam_layout ? kLatestQFileReadySpinArgRva
+                            : kLegacyQFileReadySpinArgRva;
+    const std::uintptr_t back_edge_rva =
+        latest_steam_layout ? kLatestQFileReadySpinBackEdgeRva
+                            : kLegacyQFileReadySpinBackEdgeRva;
+    const std::array<std::uint8_t, 29>& region_signature =
+        latest_steam_layout ? kLatestQFileReadySpinRegion
+                            : kQFileReadySpinRegion;
+    const std::uintptr_t region = module_base + region_rva;
+    if (!runtime_patch::MatchesBytes(region, region_signature)) {
+        log::Warn(
+            "engine_patch name=qfile_ready_sleep_yield disabled=1 "
+            "reason=signature_mismatch");
+        return false;
+    }
+    const std::size_t checkpoint = g_static_patches.checkpoint();
+    // XCHG EAX,ECX; NOP at the Sleep argument setup: the loop is only
+    // entered when EAX==1, so ECX becomes 1 for the first Sleep(1); EAX is
+    // dead until the SETZ after the loop. The back edge then re-targets
+    // past the XCHG so later iterations reload ECX from the live state
+    // field (always 1 while spinning).
+    const bool applied =
+        ApplyTransactionalPatch(
+            "qfile_ready_sleep_yield_arg",
+            module_base + arg_rva,
+            std::array<std::uint8_t, 2>{0x33, 0xC9},
+            std::array<std::uint8_t, 2>{0x91, 0x90}) &&
+        ApplyTransactionalPatch(
+            "qfile_ready_sleep_yield_backedge",
+            module_base + back_edge_rva,
+            std::array<std::uint8_t, 2>{0x74, 0xEE},
+            std::array<std::uint8_t, 2>{0x74, 0xF0});
+    if (!applied && !g_static_patches.RestoreTo(checkpoint)) {
+        log::Error(
+            "engine_patch name=qfile_ready_sleep_yield rollback_incomplete=1");
+    }
+    return applied;
+}
+
+// ---------------------------------------------------------------------------
+// SIM-01: combat list removal pass: replace sort-per-removal with a
+// selection that reproduces the walk's call sequence.
+//
+// FUN_140444e60 recomputes per-entry flags/scores, quicksorts the whole
+// 0x30-byte-element array (swaps relink the intrusive list nodes), then
+// walks from the highest key down, running the visibility test on each
+// qualifying entry until one is removed (swap-with-last erase) and the
+// function returns. The sort exists only to feed that single removal walk;
+// the walk's observable behavior is "run the test-call sequence on
+// qualifying entries in descending-key order, stop after the first
+// removal". This selection reproduces exactly that sequence without
+// touching the array.
+constexpr std::uintptr_t kLegacyCombatListSignatureRva = 0x4451A2;
+constexpr std::uintptr_t kLegacyCombatListCallSiteRva = 0x4451BF;
+constexpr std::uintptr_t kLegacyCombatListEpilogueRva = 0x445328;
+constexpr std::uintptr_t kLegacyCombatListSortRva = 0x435DB0;
+constexpr std::uintptr_t kLegacyCombatListComparatorRva = 0x522E30;
+constexpr std::uintptr_t kLegacyRefreshTransformRva = 0x191D60;
+constexpr std::uintptr_t kLegacyVisibilityRootRva = 0x0B9A40;
+constexpr std::uintptr_t kLegacyVisibilityTestRva = 0x0B9B70;
+constexpr std::uintptr_t kLegacyRemovalBroadcastRva = 0x1905C0;
+constexpr std::uintptr_t kLegacySwapEraseRva = 0x43CAE0;
+constexpr std::uintptr_t kLegacyCountGateRva = 0x2081298;
+constexpr std::uintptr_t kLegacyScoreGateRva = 0x208129C;
+constexpr std::uintptr_t kLegacyRemovalThresholdRva = 0x166D844;
+constexpr std::uintptr_t kLegacyWalkCancelFlagRva = 0x2401607;
+constexpr std::array<std::uint8_t, 34> kCombatListCallRegion{
+    0x48, 0x63, 0x06, 0x48, 0x8B, 0x4E, 0x08, 0x4C, 0x8D, 0x05, 0x80,
+    0xDC, 0x0D, 0x00, 0x48, 0x8D, 0x14, 0x40, 0x48, 0xC1, 0xE2, 0x04,
+    0x48, 0x83, 0xC2, 0xD0, 0x48, 0x03, 0xD1, 0xE8, 0xEC, 0x0B, 0xFF, 0xFF};
+
+// Latest-Steam layout remap (2026-10-30, paired lockstep disassembly).
+constexpr std::uintptr_t kLatestCombatListSignatureRva = 0x4453B2;
+constexpr std::uintptr_t kLatestCombatListCallSiteRva = 0x4453CF;
+constexpr std::uintptr_t kLatestCombatListEpilogueRva = 0x445538;
+constexpr std::uintptr_t kLatestCombatListSortRva = 0x435ED0;
+constexpr std::uintptr_t kLatestCombatListComparatorRva = 0x523090;
+constexpr std::uintptr_t kLatestRefreshTransformRva = 0x191CF0;
+constexpr std::uintptr_t kLatestVisibilityRootRva = 0x0B9AE0;
+constexpr std::uintptr_t kLatestVisibilityTestRva = 0x0B9C10;
+constexpr std::uintptr_t kLatestRemovalBroadcastRva = 0x190550;
+constexpr std::uintptr_t kLatestSwapEraseRva = 0x43CCC0;
+constexpr std::uintptr_t kLatestCountGateRva = 0x2081298;
+constexpr std::uintptr_t kLatestScoreGateRva = 0x208129C;
+constexpr std::uintptr_t kLatestRemovalThresholdRva = 0x166D8A4;
+constexpr std::uintptr_t kLatestWalkCancelFlagRva = 0x2401607;
+// Same 34 bytes with the two relative references retargeted: the LEA's
+// comparator disp (byte 10: 80 -> D0, 0x522E30 -> 0x523090) and the sort
+// CALL rel32 (bytes 30-31: EC 0B -> FC 0A, 0x435DB0 -> 0x435ED0).
+constexpr std::array<std::uint8_t, 34> kLatestCombatListCallRegion{
+    0x48, 0x63, 0x06, 0x48, 0x8B, 0x4E, 0x08, 0x4C, 0x8D, 0x05, 0xD0,
+    0xDC, 0x0D, 0x00, 0x48, 0x8D, 0x14, 0x40, 0x48, 0xC1, 0xE2, 0x04,
+    0x48, 0x83, 0xC2, 0xD0, 0x48, 0x03, 0xD1, 0xE8, 0xFC, 0x0A, 0xFF, 0xFF};
+// Selection buffer capacity before falling back to the stock sort+walk.
+constexpr std::size_t kCombatListSelectionCapacity = 2048;
+
+struct CombatListElement {
+    float key;             // +0x00 sort key (priority)
+    float timestamp;       // +0x04
+    float delta;           // +0x08
+    float score;           // +0x0C distance score
+    std::uint8_t flag;     // +0x10 validity flag (0 = candidate)
+    std::uint8_t padding[7];
+    void* node_previous;   // +0x18 intrusive node links
+    void* node_next;       // +0x20
+    void* record;          // +0x28 owner record handle
+};
+static_assert(sizeof(CombatListElement) == 0x30);
+
+using RefreshTransformFn = void(__fastcall*)(void*);
+using VisibilityRootFn = void*(__fastcall*)();
+using VisibilityTestFn = void(__fastcall*)(void* root, void* scratch32,
+                                           const float* position,
+                                           float* scales_xy,
+                                           std::uint8_t* visible);
+using RemovalBroadcastFn = void(__fastcall*)(void* owner);
+using SwapEraseFn = void(__fastcall*)(void* list, int index);
+using QuickSortFn = void(__fastcall*)(void* first, void* last,
+                                      void* compare);
+
+struct CombatListFunctions {
+    RefreshTransformFn refresh_transform = nullptr;
+    VisibilityRootFn visibility_root = nullptr;
+    VisibilityTestFn visibility_test = nullptr;
+    RemovalBroadcastFn removal_broadcast = nullptr;
+    SwapEraseFn swap_erase = nullptr;
+    QuickSortFn original_sort = nullptr;
+    void* comparator = nullptr;
+    const std::int32_t* count_gate = nullptr;
+    const float* score_gate = nullptr;
+    const float* removal_threshold = nullptr;
+    const std::uint8_t* walk_cancel_flag = nullptr;
+};
+
+CombatListFunctions g_combat_list_functions{};
+
+bool CombatValueIsNaN(float value) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7F800000u) == 0x7F800000u &&
+           (bits & 0x007FFFFFu) != 0;
+}
+
+// COMISS a, b sets CF when a < b or the operands are unordered. The walk's
+// qualifier and removal predicate both branch on that flag, so the
+// selection must use the same semantics (a NaN score both qualifies and is
+// removed on sight, exactly like the stock COMISS branches).
+bool ComissCarry(float a, float b) noexcept {
+    return a < b || CombatValueIsNaN(a) || CombatValueIsNaN(b);
+}
+
+// Ascending order equivalent to comparator 0x140522E30's effective
+// placement of NaN keys (unordered compares make their position arbitrary
+// in the stock quicksort; this comparator is a consistent strict weak
+// ordering that puts them last ascending, so they are tested first
+// descending and removed on sight - inside the stock behavior envelope).
+bool CombatKeyLess(float a, float b) noexcept {
+    const bool nan_a = CombatValueIsNaN(a);
+    const bool nan_b = CombatValueIsNaN(b);
+    if (nan_a != nan_b) {
+        return nan_b;
+    }
+    if (nan_a) {
+        return false;
+    }
+    return a < b;
+}
+
+// The removal walk's test-call sequence on elems[index], verbatim from
+// 0x14044522B..0x140445323: refresh the owner transform, build the position
+// vector, run the visibility test with its fixed 1.0f scales, and remove
+// (unlink node, broadcast, swap-with-last erase) when the removal predicate
+// holds. Returns true when the entry was removed; the stock walk returns
+// immediately after one removal.
+bool CombatListTestAndRemove(const CombatListFunctions& fns,
+                             CombatListElement* elems, void* list,
+                             int index) {
+    CombatListElement& entry = elems[index];
+    void* owner = nullptr;
+    if (entry.record != nullptr) {
+        owner = *reinterpret_cast<void**>(
+            static_cast<std::uint8_t*>(entry.record) + 0x28);
+    }
+    void* transform = nullptr;
+    if (owner != nullptr) {
+        transform = *reinterpret_cast<void**>(
+            static_cast<std::uint8_t*>(owner) + 0x58);
+    }
+    fns.refresh_transform(transform);
+    const auto* transform_bytes = static_cast<const std::uint8_t*>(transform);
+    const float position[3] = {
+        *reinterpret_cast<const float*>(transform_bytes + 0xB0),
+        *reinterpret_cast<const float*>(transform_bytes + 0xB4),
+        *reinterpret_cast<const float*>(transform_bytes + 0xB8),
+    };
+    void* root = fns.visibility_root();
+    void* test_target =
+        *reinterpret_cast<void**>(static_cast<std::uint8_t*>(root) + 0x50);
+    if (test_target != nullptr) {
+        test_target = static_cast<std::uint8_t*>(test_target) + 0x50;
+    }
+    std::uint8_t scratch[32];
+    float scales[2] = {1.0f, 1.0f};
+    std::uint8_t visible = 0;
+    fns.visibility_test(test_target, scratch, position, scales, &visible);
+    const bool remove =
+        ComissCarry(*fns.removal_threshold, entry.score) || visible == 0;
+    if (!remove) {
+        return false;
+    }
+    void** node = reinterpret_cast<void**>(&entry.node_previous);
+    if (node[2] != nullptr) {
+        void* const previous = node[0];
+        void* const next = node[1];
+        *reinterpret_cast<void**>(static_cast<std::uint8_t*>(previous) + 8) =
+            next;
+        *reinterpret_cast<void**>(next) = previous;
+        node[0] = node;
+        node[1] = node;
+    }
+    node[2] = nullptr;
+    fns.removal_broadcast(owner);
+    fns.swap_erase(list, index);
+    return true;
+}
+
+// Runs the walk's qualifier (cheap, side-effect-free) on one entry.
+bool CombatListQualifies(const CombatListFunctions& fns, int count,
+                         const CombatListElement& entry) noexcept {
+    if (entry.flag != 0) {
+        return false;
+    }
+    return count > *fns.count_gate ||
+           ComissCarry(*fns.score_gate, entry.score);
+}
+
+// Replacement for the sort call at 0x1404451BF inside FUN_140444e60. The
+// stock quicksort only feeds the descending removal walk; this reproduces
+// the walk's test-call sequence over the qualifying entries in
+// descending-key order without sorting the array itself. On cancellation
+// (the stock post-sort flag check) or an empty candidate set it returns
+// with the array untouched; the array is recomputed and re-sorted next
+// frame, so its transient order has no reader (xref audit in the evidence
+// note).
+//
+// ABI: RCX = element array (the sort's first argument), RDX = the list
+// object (the caller's RSI: {u32 count, pad, element-array pointer}). The
+// list object is NOT adjacent to the array - the swap-erase helper takes
+// the list object, so the stub forwards the caller's RSI.
+void __fastcall CombatListSelection(void* data, void* list,
+                                    void* /*last*/) {
+    const CombatListFunctions& fns = g_combat_list_functions;
+    if (fns.visibility_test == nullptr) {
+        return;
+    }
+    if (*fns.walk_cancel_flag != 0) {
+        return;
+    }
+    const int count =
+        static_cast<int>(*static_cast<std::uint32_t*>(list));
+    if (count <= 0) {
+        return;
+    }
+    auto* const elems = static_cast<CombatListElement*>(data);
+
+    std::uint32_t qualifying[kCombatListSelectionCapacity];
+    std::size_t found = 0;
+    bool overflow = false;
+    for (int i = 0; i < count; ++i) {
+        if (CombatListQualifies(fns, count, elems[i])) {
+            if (found == kCombatListSelectionCapacity) {
+                overflow = true;
+                break;
+            }
+            qualifying[found++] = static_cast<std::uint32_t>(i);
+        }
+    }
+    if (found == 0) {
+        return;
+    }
+    if (!overflow) {
+        std::sort(qualifying, qualifying + found,
+                  [elems](std::uint32_t a, std::uint32_t b) {
+                      return CombatKeyLess(elems[a].key, elems[b].key);
+                  });
+        for (std::size_t n = found; n-- > 0;) {
+            if (CombatListTestAndRemove(fns, elems, list,
+                                        static_cast<int>(qualifying[n]))) {
+                return;
+            }
+        }
+        return;
+    }
+    // Beyond the selection capacity, reproduce the stock path exactly:
+    // original quicksort, then the walk over every index descending.
+    fns.original_sort(
+        data, static_cast<std::uint8_t*>(data) + count * 0x30 - 0x30,
+        fns.comparator);
+    for (int index = count - 1; index >= 0; --index) {
+        if (!CombatListQualifies(fns, count, elems[index])) {
+            continue;
+        }
+        if (CombatListTestAndRemove(fns, elems, list, index)) {
+            return;
+        }
+    }
+}
+
+bool ApplyCombatListSelection(std::uintptr_t module_base,
+                              bool latest_steam_layout) {
+    if (module_base == 0) {
+        return false;
+    }
+    const std::uintptr_t region_rva =
+        latest_steam_layout ? kLatestCombatListSignatureRva
+                            : kLegacyCombatListSignatureRva;
+    const std::uintptr_t call_site_rva =
+        latest_steam_layout ? kLatestCombatListCallSiteRva
+                            : kLegacyCombatListCallSiteRva;
+    const std::array<std::uint8_t, 34>& region_signature =
+        latest_steam_layout ? kLatestCombatListCallRegion
+                            : kCombatListCallRegion;
+    const std::uintptr_t region = module_base + region_rva;
+    const std::uintptr_t call_site = module_base + call_site_rva;
+    const std::array<std::uint8_t, 5> kStockSortCall{
+        0xE8, static_cast<std::uint8_t>(latest_steam_layout ? 0xFC : 0xEC),
+        static_cast<std::uint8_t>(latest_steam_layout ? 0x0A : 0x0B),
+        0xFF, 0xFF};
+    if (!runtime_patch::MatchesBytes(region, region_signature) ||
+        !runtime_patch::MatchesBytes(call_site, kStockSortCall)) {
+        log::Warn(
+            "engine_patch name=combat_list_selection disabled=1 "
+            "reason=signature_mismatch");
+        return false;
+    }
+
+    CombatListFunctions functions{};
+    functions.refresh_transform = reinterpret_cast<RefreshTransformFn>(
+        module_base + (latest_steam_layout ? kLatestRefreshTransformRva
+                                           : kLegacyRefreshTransformRva));
+    functions.visibility_root = reinterpret_cast<VisibilityRootFn>(
+        module_base + (latest_steam_layout ? kLatestVisibilityRootRva
+                                           : kLegacyVisibilityRootRva));
+    functions.visibility_test = reinterpret_cast<VisibilityTestFn>(
+        module_base + (latest_steam_layout ? kLatestVisibilityTestRva
+                                           : kLegacyVisibilityTestRva));
+    functions.removal_broadcast = reinterpret_cast<RemovalBroadcastFn>(
+        module_base + (latest_steam_layout ? kLatestRemovalBroadcastRva
+                                           : kLegacyRemovalBroadcastRva));
+    functions.swap_erase = reinterpret_cast<SwapEraseFn>(
+        module_base + (latest_steam_layout ? kLatestSwapEraseRva
+                                           : kLegacySwapEraseRva));
+    functions.original_sort = reinterpret_cast<QuickSortFn>(
+        module_base + (latest_steam_layout ? kLatestCombatListSortRva
+                                           : kLegacyCombatListSortRva));
+    functions.comparator = reinterpret_cast<void*>(
+        module_base + (latest_steam_layout ? kLatestCombatListComparatorRva
+                                           : kLegacyCombatListComparatorRva));
+    functions.count_gate = static_cast<const std::int32_t*>(
+        reinterpret_cast<const void*>(
+            module_base + (latest_steam_layout ? kLatestCountGateRva
+                                               : kLegacyCountGateRva)));
+    functions.score_gate = static_cast<const float*>(
+        reinterpret_cast<const void*>(
+            module_base + (latest_steam_layout ? kLatestScoreGateRva
+                                               : kLegacyScoreGateRva)));
+    functions.removal_threshold =
+        static_cast<const float*>(reinterpret_cast<const void*>(
+            module_base + (latest_steam_layout ? kLatestRemovalThresholdRva
+                                               : kLegacyRemovalThresholdRva)));
+    functions.walk_cancel_flag = static_cast<const std::uint8_t*>(
+        reinterpret_cast<const void*>(
+            module_base + (latest_steam_layout ? kLatestWalkCancelFlagRva
+                                               : kLegacyWalkCancelFlagRva)));
+    g_combat_list_functions = functions;
+
+    std::uint8_t* const page = AllocateRelayPageNear(module_base);
+    if (page == nullptr) {
+        log::Warn(
+            "engine_patch name=combat_list_selection disabled=1 "
+            "reason=relay_page_unavailable");
+        return false;
+    }
+    // Relay stub: the stock call is mid-function, so the replacement must
+    // not return to the walk bytes after it. Align the stack, forward the
+    // caller's RSI (the list object) as the second argument, run the
+    // selection, discard the pad and the stock return address, then jump
+    // into FUN_140444e60's own epilogue (restores RBP/R15/XMM6/R13/RDI and
+    // returns to the function's caller).
+    const std::uintptr_t helper =
+        reinterpret_cast<std::uintptr_t>(&CombatListSelection);
+    const std::uintptr_t epilogue =
+        module_base + (latest_steam_layout ? kLatestCombatListEpilogueRva
+                                           : kLegacyCombatListEpilogueRva);
+    std::array<std::uint8_t, 35> stub{
+        0x48, 0x83, 0xEC, 0x08,              // SUB RSP,8 (16-align the call)
+        0x48, 0x89, 0xF2,                    // MOV RDX,RSI (list object)
+        0x48, 0xB8, 0,    0,    0,    0,     // MOV RAX, helper
+        0,    0,    0,    0,
+        0xFF, 0xD0,                          // CALL RAX
+        0x48, 0x83, 0xC4, 0x10,              // ADD RSP,0x10 (pad + stock ret)
+        0x48, 0xB8, 0,    0,    0,    0,     // MOV RAX, epilogue
+        0,    0,    0,    0,
+        0xFF, 0xE0};                         // JMP RAX
+    std::memcpy(stub.data() + 9, &helper, sizeof(helper));
+    std::memcpy(stub.data() + 25, &epilogue, sizeof(epilogue));
+    std::memcpy(page, stub.data(), stub.size());
+    DWORD old_protection = 0;
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old_protection) ||
+        !FlushInstructionCache(GetCurrentProcess(), page, 4096)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        log::Warn(
+            "engine_patch name=combat_list_selection disabled=1 "
+            "reason=relay_seal_failed");
+        return false;
+    }
+    const auto replacement =
+        MakeRelativeCall<5>(call_site, reinterpret_cast<std::uintptr_t>(page));
+    if (!replacement.has_value()) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        log::Warn(
+            "engine_patch name=combat_list_selection disabled=1 "
+            "reason=relay_out_of_range");
+        return false;
+    }
+    return ApplyTransactionalPatch("combat_list_selection", call_site,
+                                   kStockSortCall, *replacement);
+}
+
 std::uint32_t RequestedFeatureMask(const Config& config) noexcept {
     std::uint32_t mask = 0;
     if (config.fix_first_run_resolution) {
@@ -2399,9 +2754,6 @@ std::uint32_t RequestedFeatureMask(const Config& config) noexcept {
     if (config.fix_thread_creation_failure) {
         mask |= kFeatureThreadGuard;
     }
-    if (config.restore_character_wetness) {
-        mask |= kFeatureCharacterSurface;
-    }
     if (config.force_raw_mouse_input) {
         mask |= kFeatureRawMouseInput;
     }
@@ -2411,6 +2763,16 @@ std::uint32_t RequestedFeatureMask(const Config& config) noexcept {
     if (config.controller_left_stick_deadzone != input::kStockDeadzone ||
         config.controller_right_stick_deadzone != input::kStockDeadzone) {
         mask |= kFeatureControllerDeadzone;
+    }
+    // Internal churn fixes (no research-only INI surface beyond their
+    // [Stability] switches): the async file-load poller burns a core with
+    // Sleep(0) where the module's own convention is Sleep(1), and the
+    // per-frame removal pass sorts its whole list to take one element.
+    if (config.fix_qfile_ready_sleep_yield) {
+        mask |= kFeatureQFileReadySleepYield;
+    }
+    if (config.fix_combat_list_selection) {
+        mask |= kFeatureCombatListSelection;
     }
     return mask;
 }
@@ -2434,8 +2796,6 @@ bool AllRequestedFeaturesResolved(std::uint32_t mask) noexcept {
            ((mask & kFeatureFileSize) == 0 || g_file_size_resolved) &&
            ((mask & kFeatureVramPoolLock) == 0 || g_vram_pool_lock_resolved) &&
            ((mask & kFeatureVramCapacity) == 0 || g_vram_capacity_resolved) &&
-           ((mask & kFeatureCharacterSurface) == 0 ||
-            g_character_surface_resolved) &&
            ((mask & kFeatureRawMouseInput) == 0 ||
             g_raw_mouse_input_resolved) &&
            ((mask & kFeatureCameraSmoothing) == 0 ||
@@ -2445,7 +2805,11 @@ bool AllRequestedFeaturesResolved(std::uint32_t mask) noexcept {
            ((mask & kFeatureResourceFailureRecovery) == 0 ||
             g_resource_failure_recovery_resolved) &&
            ((mask & kFeatureContactListOverflow) == 0 ||
-            g_contact_list_overflow_resolved);
+            g_contact_list_overflow_resolved) &&
+           ((mask & kFeatureQFileReadySleepYield) == 0 ||
+            g_qfile_ready_sleep_yield_resolved) &&
+           ((mask & kFeatureCombatListSelection) == 0 ||
+            g_combat_list_selection_resolved);
 }
 
 void ResetFeatureResolutionState() noexcept {
@@ -2465,12 +2829,13 @@ void ResetFeatureResolutionState() noexcept {
     g_file_size_resolved = false;
     g_vram_pool_lock_resolved = false;
     g_vram_capacity_resolved = false;
-    g_character_surface_resolved = false;
     g_raw_mouse_input_resolved = false;
     g_camera_smoothing_resolved = false;
     g_controller_deadzone_resolved = false;
     g_resource_failure_recovery_resolved = false;
     g_contact_list_overflow_resolved = false;
+    g_qfile_ready_sleep_yield_resolved = false;
+    g_combat_list_selection_resolved = false;
 }
 
 bool ApplySaveGuards(std::uintptr_t module_base, bool latest_steam_layout) {
@@ -2661,7 +3026,99 @@ bool ApplyThreadFailureGuards(std::uintptr_t module_base,
     return applied;
 }
 
+std::atomic<unsigned long long> g_online_probe_stall_fix_applications = 0;
+
+void* WINAPI OnlineProbeOpenUrlStub(void* internet_handle,
+                                    const char* url,
+                                    const char* headers,
+                                    unsigned long headers_length,
+                                    unsigned long flags,
+                                    unsigned long long context) {
+    (void)internet_handle;
+    (void)headers;
+    (void)headers_length;
+    (void)flags;
+    (void)context;
+    // The Eidos online-service domain is shut down, so the real
+    // InternetOpenUrlA only ever returns NULL after a blocking network
+    // timeout (measured 1387.085 ms per boot; doc 296). Returning the same
+    // NULL immediately lets the stock caller run its normal offline path
+    // with every side effect intact (doc 299).
+    const unsigned long long application =
+        g_online_probe_stall_fix_applications.fetch_add(1,
+                                                        std::memory_order_relaxed) +
+        1;
+    if (application <= 4) {
+        log::InfoF("online_probe_stall_fix applied=%llu url_arg=0x%p outcome=offline",
+                   application,
+                   reinterpret_cast<const void*>(url));
+    }
+    return nullptr;
+}
+
 }  // namespace
+
+bool ApplyOnlineProbeStallFix(std::uintptr_t module_base,
+                              bool latest_steam_layout) {
+    if (module_base == 0) {
+        return false;
+    }
+    // Latest-Steam remap (site-evidence-wave2.md): the call site shifted
+    // -0xD0 and the indirect-call disp32 moved with the import thunk, so
+    // the expected call bytes differ per layout.
+    constexpr std::array<std::uint8_t, 6> kLatestOnlineProbeOpenUrlCall{
+        0xFF, 0x15, 0x65, 0x49, 0xBF, 0x00};
+    const std::uintptr_t call_site =
+        module_base + (latest_steam_layout ? 0x00A36FC5
+                                           : kLegacyOnlineProbeOpenUrlCallRva);
+    const std::array<std::uint8_t, 6>& expected_call =
+        latest_steam_layout ? kLatestOnlineProbeOpenUrlCall
+                            : kLegacyOnlineProbeOpenUrlCall;
+    std::uint8_t* const page = AllocateRelayPageNear(module_base);
+    if (page == nullptr) {
+        log::Warn(
+            "online_probe_stall_fix disabled=1 reason=relay_page_unavailable");
+        return false;
+    }
+    // Relay thunk: mov rax, imm64(OnlineProbeOpenUrlStub); jmp rax.
+    constexpr std::array<std::uint8_t, 12> kThunk{
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+    std::array<std::uint8_t, 12> thunk = kThunk;
+    const std::uintptr_t stub =
+        reinterpret_cast<std::uintptr_t>(&OnlineProbeOpenUrlStub);
+    std::memcpy(thunk.data() + 2, &stub, sizeof(stub));
+    std::memcpy(page, thunk.data(), thunk.size());
+    DWORD old_protection = 0;
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old_protection) ||
+        !FlushInstructionCache(GetCurrentProcess(), page, thunk.size())) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        log::Warn("online_probe_stall_fix disabled=1 reason=relay_protect_failed");
+        return false;
+    }
+    const auto replacement = MakeRelativeCall<6>(
+        call_site, reinterpret_cast<std::uintptr_t>(page));
+    if (!replacement.has_value()) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        log::Warn("online_probe_stall_fix disabled=1 reason=relay_out_of_range");
+        return false;
+    }
+    const std::size_t checkpoint = g_static_patches.checkpoint();
+    const bool applied = ApplyTransactionalPatch(
+        "online_probe_open_url_fail_fast",
+        call_site,
+        expected_call,
+        *replacement);
+    if (!applied && !g_static_patches.RestoreTo(checkpoint)) {
+        log::Error("engine_patch group=online_probe_stall_fix rollback_incomplete=1");
+    }
+    log::InfoF(
+        "online_probe_stall_fix requested=1 installed=%d "
+        "layout=%s target=0x%p behavior=stock_flow_fail_fast_url",
+        applied ? 1 : 0,
+        latest_steam_layout ? "latest_steam" : "legacy_researched",
+        reinterpret_cast<void*>(call_site));
+    return applied;
+}
 
 bool IsSafeSavePayload(std::uintptr_t payload,
                        std::uint32_t payload_size) noexcept {
@@ -2872,8 +3329,6 @@ bool InitializeStaticPatches(
         const bool previous_file_size_resolved = g_file_size_resolved;
         const bool previous_vram_pool_lock_resolved = g_vram_pool_lock_resolved;
         const bool previous_vram_capacity_resolved = g_vram_capacity_resolved;
-        const bool previous_character_surface_resolved =
-            g_character_surface_resolved;
         const bool previous_raw_mouse_input_resolved =
             g_raw_mouse_input_resolved;
         const bool previous_camera_smoothing_resolved =
@@ -2884,6 +3339,10 @@ bool InitializeStaticPatches(
             g_resource_failure_recovery_resolved;
         const bool previous_contact_list_overflow_resolved =
             g_contact_list_overflow_resolved;
+        const bool previous_qfile_ready_sleep_yield_resolved =
+            g_qfile_ready_sleep_yield_resolved;
+        const bool previous_combat_list_selection_resolved =
+            g_combat_list_selection_resolved;
         g_spherical_reflection_resolved =
             (requested_mask & kFeatureSphericalReflection) == 0 ||
             ((previous_mask & kFeatureSphericalReflection) != 0 &&
@@ -2928,10 +3387,6 @@ bool InitializeStaticPatches(
             (requested_mask & kFeatureVramCapacity) == 0 ||
             ((previous_mask & kFeatureVramCapacity) != 0 &&
              previous_vram_capacity_resolved);
-        g_character_surface_resolved =
-            (requested_mask & kFeatureCharacterSurface) == 0 ||
-            ((previous_mask & kFeatureCharacterSurface) != 0 &&
-             previous_character_surface_resolved);
         g_raw_mouse_input_resolved =
             (requested_mask & kFeatureRawMouseInput) == 0 ||
             ((previous_mask & kFeatureRawMouseInput) != 0 &&
@@ -2952,6 +3407,14 @@ bool InitializeStaticPatches(
             (requested_mask & kFeatureContactListOverflow) == 0 ||
             ((previous_mask & kFeatureContactListOverflow) != 0 &&
              previous_contact_list_overflow_resolved);
+        g_qfile_ready_sleep_yield_resolved =
+            (requested_mask & kFeatureQFileReadySleepYield) == 0 ||
+            ((previous_mask & kFeatureQFileReadySleepYield) != 0 &&
+             previous_qfile_ready_sleep_yield_resolved);
+        g_combat_list_selection_resolved =
+            (requested_mask & kFeatureCombatListSelection) == 0 ||
+            ((previous_mask & kFeatureCombatListSelection) != 0 &&
+             previous_combat_list_selection_resolved);
         g_requested_feature_mask = requested_mask;
         g_requested_feature_mask_valid = true;
         g_initialization_complete.store(false, std::memory_order_release);
@@ -3051,6 +3514,20 @@ bool InitializeStaticPatches(
                 ApplyAudioFileOpenGuard(module_base, latest_steam_layout);
         }
 
+        if (!g_qfile_ready_sleep_yield_resolved) {
+            g_qfile_ready_sleep_yield_resolved = ApplyQFileReadySleepYield(
+                module_base, latest_steam_layout);
+            log::InfoF("engine_fix qfile_ready_sleep_yield=%d",
+                       g_qfile_ready_sleep_yield_resolved ? 1 : 0);
+        }
+
+        if (!g_combat_list_selection_resolved) {
+            g_combat_list_selection_resolved = ApplyCombatListSelection(
+                module_base, latest_steam_layout);
+            log::InfoF("engine_fix combat_list_selection=%d",
+                       g_combat_list_selection_resolved ? 1 : 0);
+        }
+
         if (!g_file_size_resolved) {
             const std::uintptr_t address =
                 module_base + (latest_steam_layout ? kLatestFileSizeCombineRva
@@ -3072,12 +3549,6 @@ bool InitializeStaticPatches(
         if (!g_vram_capacity_resolved) {
             g_vram_capacity_resolved =
                 ApplyVramCapacityReporting(module_base, latest_steam_layout);
-        }
-
-        if (config.restore_character_wetness && !g_character_surface_resolved) {
-            g_character_surface_resolved =
-                ApplyCharacterSurfaceBridge(module_base, latest_steam_layout,
-                                            config.restore_character_wetness);
         }
 
         if (config.improve_spherical_reflections &&

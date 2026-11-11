@@ -629,8 +629,10 @@ function Test-ModIniDesignContract {
         'Shadows'
         'Display'
         'Gameplay'
+        'Audio'
         'Stability'
         'AntiAliasing'
+        'Tonemapping'
     )
     $output = & $ValidatorPath `
         -Path $Path `
@@ -770,7 +772,7 @@ $resolvedNormalTests =
     Get-ResolvedLeafPath -Path $NormalTestsPath -Description 'Normal test executable'
 $resolvedFinalTests =
     Get-ResolvedLeafPath -Path $FinalTestsPath -Description 'Final-policy test executable'
-$readmePath = Get-ResolvedLeafPath -Path (Join-Path $repoRoot 'README.md') `
+$readmePath = Get-ResolvedLeafPath -Path (Join-Path $repoRoot 'README.txt') `
     -Description 'SPatch README'
 $configHeaderPath = Get-ResolvedLeafPath `
     -Path (Join-Path $repoRoot 'src\Config.h') `
@@ -779,7 +781,7 @@ $modIniDesignValidatorPath = Get-ResolvedLeafPath `
     -Path (Join-Path $scriptRoot 'Test-ModIniDesign.ps1') `
     -Description 'Repository INI-design validator'
 $noticePath = Get-ResolvedLeafPath `
-    -Path (Join-Path $noticeRoot 'THIRD_PARTY_NOTICES.md') `
+    -Path (Join-Path $noticeRoot 'THIRD_PARTY_NOTICES.txt') `
     -Description 'Third-party notices'
 $minHookLicense = Get-ResolvedLeafPath `
     -Path (Join-Path $noticeRoot 'licenses\MinHook-BSD-2-Clause.txt') `
@@ -850,8 +852,8 @@ if (Test-Path -LiteralPath $pdbPath -PathType Leaf) {
 $canonicalArtifactHash = Get-Sha256 -Path $resolvedArtifact
 
 $pinnedPayloadHashes = [ordered]@{
-    'THIRD_PARTY_NOTICES.md' =
-        '9DEF04137AF8AC17BF3EA811594D3E9E9E98A5B88C96AAF09E750AB182F38386'
+    'THIRD_PARTY_NOTICES.txt' =
+        '817E8FC921B327E36035215D5C7EC617CD82AD2A63A5F2CC95D86AA9653A40EF'
     'licenses/MinHook-BSD-2-Clause.txt' =
         '2EC244F9AC8ECD4E07E2121068011AB7FDA7B31338167DB7D0B6EFBE7A4994CB'
     'licenses/SMAA-MIT.txt' =
@@ -912,8 +914,8 @@ try {
 
     $stagedArtifact = Join-Path $stagingPackage 'SPatch.asi'
     $stagedIni = Join-Path $stagingPackage 'SPatch.ini'
-    $stagedReadme = Join-Path $stagingPackage 'README.md'
-    $stagedNotice = Join-Path $stagingPackage 'THIRD_PARTY_NOTICES.md'
+    $stagedReadme = Join-Path $stagingPackage 'README.txt'
+    $stagedNotice = Join-Path $stagingPackage 'THIRD_PARTY_NOTICES.txt'
     $stagedMinHookLicense =
         Join-Path $stagingPackage 'licenses\MinHook-BSD-2-Clause.txt'
     $stagedSmaaLicense = Join-Path $stagingPackage 'licenses\SMAA-MIT.txt'
@@ -1044,10 +1046,10 @@ try {
     $expectedPayload = @(Get-OrdinalSortedStrings @(
         'licenses/MinHook-BSD-2-Clause.txt'
         'licenses/SMAA-MIT.txt'
-        'README.md'
+        'README.txt'
         'SPatch.asi'
         'SPatch.ini'
-        'THIRD_PARTY_NOTICES.md'
+        'THIRD_PARTY_NOTICES.txt'
     ))
     $payloadFiles = @(Get-ChildItem -LiteralPath $stagingPackage -File -Recurse)
     $payloadPaths = @($payloadFiles | ForEach-Object {

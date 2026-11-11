@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace spatch::hook_guard {
@@ -119,6 +120,108 @@ struct Result {
 };
 
 [[nodiscard]] const char* StatusName(Status status) noexcept;
+
+// DXGI hook-target ownership (fight-club crash fix).
+//
+// The SMAA Present/Resize detours chain into whatever owns the swapchain
+// method target. Byte-verification alone cannot catch a foreign-owned target:
+// a third-party dxgi.dll (for example a game-directory wrapper) matches its
+// own disk image, so it verifies clean and SPatch still links its detour
+// into foreign Present-chain code. Accept only first-party owners:
+//
+//   1. the game executable itself, or
+//   2. dxgi.dll living directly in the OS system directory, or
+//   3. the Steam overlay renderer, which keeps its existing dedicated
+//      redirect-chain tracking in SmaaRuntime.cpp
+//      (ResolveCompatibleHookTarget) and stays supported.
+//
+// Everything else (game-directory dxgi wrappers, unknown modules, bare
+// filenames with no directory) is rejected and SMAA stays fail-open on
+// stock AA.
+//
+// Pure and constexpr so the ownership table is unit-testable without a D3D
+// device. ASCII case-fold only: owner paths are compared by directory and
+// file name, both ASCII in practice; non-ASCII bytes compare exact.
+[[nodiscard]] constexpr wchar_t FoldDxgiPathChar(wchar_t value) noexcept {
+    if (value == L'/') {
+        return L'\\';
+    }
+    if (value >= L'A' && value <= L'Z') {
+        return static_cast<wchar_t>(value + (L'a' - L'A'));
+    }
+    return value;
+}
+
+[[nodiscard]] constexpr bool EqualDxgiPath(std::wstring_view left,
+                                           std::wstring_view right) noexcept {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (FoldDxgiPathChar(left[index]) != FoldDxgiPathChar(right[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool IsDxgiPathSlash(wchar_t value) noexcept {
+    return value == L'\\' || value == L'/';
+}
+
+[[nodiscard]] constexpr std::wstring_view TrimDxgiTrailingSlashes(
+    std::wstring_view path) noexcept {
+    while (!path.empty() && IsDxgiPathSlash(path.back())) {
+        path.remove_suffix(1);
+    }
+    return path;
+}
+
+[[nodiscard]] constexpr std::wstring_view DxgiBaseName(std::wstring_view path) noexcept {
+    std::size_t last_slash = path.size();
+    for (std::size_t index = 0; index < path.size(); ++index) {
+        if (IsDxgiPathSlash(path[index])) {
+            last_slash = index + 1;
+        }
+    }
+    return path.substr(last_slash);
+}
+
+[[nodiscard]] constexpr std::wstring_view DxgiDirName(std::wstring_view path) noexcept {
+    std::size_t last_slash = path.size();
+    for (std::size_t index = 0; index < path.size(); ++index) {
+        if (IsDxgiPathSlash(path[index])) {
+            last_slash = index;
+        }
+    }
+    if (last_slash == path.size()) {
+        return std::wstring_view{};
+    }
+    return TrimDxgiTrailingSlashes(path.substr(0, last_slash));
+}
+
+[[nodiscard]] constexpr bool IsFirstPartyDxgiOwner(std::wstring_view owner_path,
+                                                  std::wstring_view game_exe_path,
+                                                  std::wstring_view system_directory) noexcept {
+    if (owner_path.empty()) {
+        return false;
+    }
+    if (!game_exe_path.empty() && EqualDxgiPath(owner_path, game_exe_path)) {
+        return true;
+    }
+    const std::wstring_view leaf = DxgiBaseName(owner_path);
+    if (EqualDxgiPath(leaf, std::wstring_view(L"gameoverlayrenderer64.dll"))) {
+        return true;
+    }
+    if (system_directory.empty()) {
+        return false;
+    }
+    if (!EqualDxgiPath(leaf, std::wstring_view(L"dxgi.dll"))) {
+        return false;
+    }
+    return EqualDxgiPath(DxgiDirName(owner_path),
+                         TrimDxgiTrailingSlashes(system_directory));
+}
 
 // Single-owner bootstrap helper.  Initialize maps the exact executable backing
 // the supplied loaded module (the process executable when module_base is null).

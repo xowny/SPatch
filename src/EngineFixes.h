@@ -57,4 +57,12 @@ struct ReflectionResolution {
 [[nodiscard]] bool ShutdownStaticPatches();
 [[nodiscard]] bool IsInitialized();
 
+// Doc-295/296 P2: redirects the single InternetOpenUrlA call site inside the
+// boot connectivity probe (legacy 0x00A37095) to a fail-fast stub so the
+// retired online service's blocking timeout never runs, while the rest of
+// the stock probe function, including its manager-construction side
+// effects, executes unchanged. Legacy layout only; fails closed elsewhere.
+[[nodiscard]] bool ApplyOnlineProbeStallFix(std::uintptr_t module_base,
+                                            bool latest_steam_layout);
+
 }  // namespace spatch::engine_fixes

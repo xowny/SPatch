@@ -84,6 +84,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="tests\CutsceneTimingTests.h" />
     <ClInclude Include="src\AverageWindowPolicy.h" />
     <ClInclude Include="src\CharacterEyeFix.h" />
     <ClInclude Include="src\CharacterWetnessPolicy.h" />
@@ -96,12 +97,27 @@
     <ClCompile Include="src\HookTargetGuard.cpp" />
     <ClCompile Include="src\Logger.cpp" />
     <ClCompile Include="src\PedestrianTiming.cpp" />
+    <ClCompile Include="src\PoolDiagnostics.cpp" />
+    <ClCompile Include="src\PoolHeadroom.cpp" />
     <ClCompile Include="src\RuntimePatch.cpp" />
     <ClCompile Include="src\VersionGuard.cpp" />
+    <ClCompile Include="src\StimulusTelemetry.cpp" />
+    <ClCompile Include="src\StimulusInitEmitterProbe.cpp" />
     <ClCompile Include="tests\ConfigVersionTests.cpp" />
+    <ClCompile Include="tests\CutsceneTimingTests.cpp" />
+    <ClCompile Include="tests\FrameLimiterPolicyTests.cpp" />
+<ClCompile Include="tests\GTAVSpeedShakePolicyTests.cpp" />
+    <ClCompile Include="tests\AgxPolicyTests.cpp" />
+    <ClCompile Include="tests\PoolDiagnosticsTests.cpp" />
+    <ClCompile Include="tests\PushVoiceLinePolicyTests.cpp" />
+    <ClCompile Include="tests\WeiVoiceLinePolicyTests.cpp" />
     <ClCompile Include="tests\HookTargetGuardTests.cpp" />
+    <ClCompile Include="tests\NpcEffectsGuardTests.cpp" />
     <ClCompile Include="tests\TextureFilteringPolicyTests.cpp" />
     <ClCompile Include="tests\VehicleCameraPolicyTests.cpp" />
+    <ClCompile Include="tests\StimulusOptInLayoutTests.cpp" />
+    <ClCompile Include="tests\VehicleLightShadowPolicyTests.cpp" />
+    <ClCompile Include="tests\VehicleBeamLightPolicyTests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\ArchiveEntryPolicy.h" />
@@ -114,12 +130,18 @@
     <ClInclude Include="src\DisplaySettings.h" />
     <ClInclude Include="src\EngineFixes.h" />
     <ClInclude Include="src\FogRestorationPolicy.h" />
+    <ClInclude Include="src\GTAVSpeedShakePolicy.h" />
+    <ClInclude Include="src\AgxPolicy.h" />
+    <ClInclude Include="src\AgxToneMapping.h" />
     <ClInclude Include="src\HooksSummary.h" />
     <ClInclude Include="src\HookTargetGuard.h" />
     <ClInclude Include="src\InputPolicy.h" />
     <ClInclude Include="src\Logger.h" />
     <ClInclude Include="src\NisActorProbe.h" />
     <ClInclude Include="src\PedestrianTiming.h" />
+    <ClInclude Include="src\PoolDiagnostics.h" />
+    <ClInclude Include="src\PoolHeadroom.h" />
+    <ClInclude Include="src\PushVoiceLinePolicy.h" />
     <ClInclude Include="src\QFileIoPolicy.h" />
     <ClInclude Include="src\QcmpPolicy.h" />
     <ClInclude Include="src\RuntimePatch.h" />
@@ -127,7 +149,17 @@
     <ClInclude Include="src\TextureFilteringPolicy.h" />
     <ClInclude Include="src\VehicleCameraPolicy.h" />
     <ClInclude Include="src\VersionGuard.h" />
+    <ClInclude Include="src\StimulusTelemetry.h" />
+    <ClInclude Include="src\StimulusInitEmitterProbe.h" />
+    <ClInclude Include="tests\StimulusOptInLayoutTests.h" />
     <ClInclude Include="tests\HookTargetGuardTests.h" />
+    <ClInclude Include="tests\NpcEffectsGuardTests.h" />
+    <ClInclude Include="tests\FrameLimiterPolicyTests.h" />
+<ClInclude Include="tests\GTAVSpeedShakePolicyTests.h" />
+    <ClInclude Include="tests\AgxPolicyTests.h" />
+    <ClInclude Include="tests\PoolDiagnosticsTests.h" />
+    <ClInclude Include="tests\PushVoiceLinePolicyTests.h" />
+    <ClInclude Include="tests\WeiVoiceLinePolicyTests.h" />
   </ItemGroup>
   <Target Name="ValidateFinalReleaseRequest"
           BeforeTargets="PrepareForBuild"

@@ -532,9 +532,37 @@ struct WriteResult {
     WriteOutcome outcome = WriteOutcome::FailedNoMutation;
     bool protection_restore_pending = false;
     DWORD original_protection = 0;
+    // Last protection observed while trying to restore; reported after the
+    // thread freeze is lifted so a Wine/Proton mismatch is diagnosable.
+    DWORD observed_protection = 0;
 };
 
 constexpr unsigned int kProtectionRestoreAttempts = 8;
+
+// Can this page state be written through? Mask the low byte and ignore the
+// modifier flags, matching IsReadableProtection in EngineFixes.cpp.
+//
+// This has to accept the WRITECOPY spellings, not just PAGE_EXECUTE_READWRITE.
+// On Wine/Proton a write to a file-backed image section produces a copy-on-write
+// page, so VirtualQuery reports PAGE_EXECUTE_WRITECOPY (0x80) where Windows
+// reports PAGE_EXECUTE_READWRITE (0x40). Requiring the exact Windows spelling
+// made TryRestoreOwnedPageProtectionLocked fail for every static patch under
+// Proton, which marked the patch group rollback-incomplete and aborted hook
+// initialization completely: the mod loaded but every hook stayed pass-through.
+constexpr bool IsWritableProtection(DWORD protection) noexcept {
+    if ((protection & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        return false;
+    }
+    switch (protection & 0xFFu) {
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            return true;
+        default:
+            return false;
+    }
+}
 
 bool QueryRangeProtection(std::uintptr_t address,
                           std::size_t size,
@@ -566,9 +594,15 @@ bool QueryRangeProtection(std::uintptr_t address,
 // g_patch_transaction_mutex must be held.  Restore only the RWX state that
 // this transaction installed.  If another writer changed the protection, do
 // not overwrite its state; retain the uncertainty record for a later retry.
+//
+// `observed` (optional) receives the last protection actually seen, so the
+// caller can report it AFTER the thread freeze is lifted. Do not log from in
+// here: every other thread is suspended, and the logger's mutex may be held by
+// one of them.
 bool TryRestoreOwnedPageProtectionLocked(std::uintptr_t address,
                                          std::size_t size,
-                                         DWORD original_protection) noexcept {
+                                         DWORD original_protection,
+                                         DWORD* observed = nullptr) noexcept {
     if (original_protection == 0) {
         return false;
     }
@@ -577,10 +611,13 @@ bool TryRestoreOwnedPageProtectionLocked(std::uintptr_t address,
         if (!QueryRangeProtection(address, size, current_protection)) {
             return false;
         }
+        if (observed != nullptr) {
+            *observed = current_protection;
+        }
         if (current_protection == original_protection) {
             return true;
         }
-        if (current_protection != PAGE_EXECUTE_READWRITE) {
+        if (!IsWritableProtection(current_protection)) {
             return false;
         }
 
@@ -589,7 +626,7 @@ bool TryRestoreOwnedPageProtectionLocked(std::uintptr_t address,
                            size,
                            original_protection,
                            &previous_protection)) {
-            if (previous_protection == PAGE_EXECUTE_READWRITE ||
+            if (IsWritableProtection(previous_protection) ||
                 previous_protection == original_protection) {
                 return true;
             }
@@ -669,6 +706,7 @@ WriteResult WriteProcessBytes(std::uintptr_t address,
     bool rollback_verified = true;
     bool protection_restored = true;
     DWORD old_protection = 0;
+    DWORD observed_protection = 0;
     bool protection_changed = false;
 
     // Revalidate after the stable freeze. The earlier classification is only
@@ -686,7 +724,7 @@ WriteResult WriteProcessBytes(std::uintptr_t address,
             FlushInstructionCache(
                 GetCurrentProcess(), reinterpret_cast<void*>(address), bytes.size())) {
             if (TryRestoreOwnedPageProtectionLocked(
-                    address, bytes.size(), old_protection)) {
+                    address, bytes.size(), old_protection, &observed_protection)) {
                 protection_changed = false;
                 protection_restored = true;
                 write_succeeded = true;
@@ -704,7 +742,7 @@ WriteResult WriteProcessBytes(std::uintptr_t address,
             FlushInstructionCache(
                 GetCurrentProcess(), reinterpret_cast<void*>(address), rollback_bytes.size());
         protection_restored = TryRestoreOwnedPageProtectionLocked(
-            address, bytes.size(), old_protection);
+            address, bytes.size(), old_protection, &observed_protection);
         if (protection_restored) {
             protection_changed = false;
         }
@@ -727,7 +765,8 @@ WriteResult WriteProcessBytes(std::uintptr_t address,
     }
     return {WriteOutcome::FailedMutationPossible,
             protection_changed && !protection_restored,
-            protection_changed && !protection_restored ? old_protection : 0};
+            protection_changed && !protection_restored ? old_protection : 0,
+            observed_protection};
 }
 
 }  // namespace
@@ -827,6 +866,18 @@ ApplyResult Registry::Apply(std::string name,
         applied_.back().protection_restore_pending =
             write_result.protection_restore_pending;
         applied_.back().original_protection = write_result.original_protection;
+        // Threads are thawed by now, so logging here is safe. The observed
+        // value is what VirtualQuery reported while we still owned the page;
+        // if a Wine/Proton protection spelling ever differs again this line
+        // names it instead of leaving only "write_failed".
+        if (write_result.protection_restore_pending) {
+            log::WarnF("runtime_patch protection_restore_pending name=%s "
+                       "target=0x%p observed=0x%lX expected=0x%lX",
+                       name.c_str(),
+                       reinterpret_cast<void*>(address),
+                       static_cast<unsigned long>(write_result.observed_protection),
+                       static_cast<unsigned long>(write_result.original_protection));
+        }
         return ApplyResult::WriteFailed;
     }
 

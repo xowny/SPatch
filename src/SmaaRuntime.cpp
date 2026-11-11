@@ -3,7 +3,12 @@
 #include "Logger.h"
 #include "HookTargetGuard.h"
 #include "SystemLibrary.h"
+#include "FrameLimiterPolicy.h"
+#include "ShadowScale.h"
+#include "VersionGuard.h"
 #include <Windows.h>
+#include <cwchar>
+#include <filesystem>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
@@ -15,10 +20,12 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <mutex>
+#include <unordered_map>
 #include <new>
 #include <string>
 #include <type_traits>
@@ -27,7 +34,7 @@
 
 #include "../third_party/smaa/AreaTex.h"
 #include "../third_party/smaa/SearchTex.h"
-#include "SmaaShaderSource.inl"
+#include "IconStabilizerShaderSource.inl"
 
 namespace spatch::smaa {
 namespace {
@@ -147,6 +154,102 @@ AtomicHookByteSnapshot g_resize_buffers_hook_bytes{};
 std::atomic<bool> g_present_hook_bytes_captured{false};
 std::atomic<bool> g_resize_hook_bytes_captured{false};
 std::atomic<bool> g_owned_hook_bytes_valid{false};
+// Present-only fallback: when the ResizeBuffers target cannot be safely
+// hooked (a third-party overlay owns the function with a chain we must not
+// link into), SMAA runs on the Present hook alone and detects buffer-size
+// changes from the swap-chain descriptor inside DetourPresent instead. Every
+// resize-gated check below treats a null resize target as complete while this
+// is set; a later successful resize install clears it and returns to full
+// ownership.
+std::atomic<bool> g_present_only_mode{false};
+std::atomic<bool> g_present_only_logged{false};
+// Last descriptor seen in present-only mode. Written only on the render
+// thread from DetourPresent; no other thread reads or writes it.
+DXGI_SWAP_CHAIN_DESC g_present_only_desc{};
+std::atomic<bool> g_present_only_desc_valid{false};
+
+// Foreign-hook repair (deterministic SMAA). The bundled Galaxy SDK patches
+// the DXGI present path nondeterministically around our install: boot
+// evidence shows our entry bytes clobbered between our verify and our
+// post-create capture (smaa_present_hook_snapshot_fail) and sessions where
+// our detour silently stops firing. The owned-window snapshot below is the
+// exact healthy entry state (our patch bytes plus the pristine bytes MinHook
+// preserved around them), so whenever a live window diverges, writing the
+// snapshot back reconnects our detour. A patch war with the foreign hooker
+// is bounded: too many repairs in one window fail the feature open.
+constexpr std::size_t kHookWindowBytes = 32;
+constexpr std::size_t kHookWindowLead = 8;  // bytes before the entry
+constexpr unsigned int kHookRepairMaxPerWindow = 8;
+constexpr unsigned long long kHookRepairWindowMs = 30000;
+
+struct HookWindowSnapshot {
+    static constexpr std::size_t kWordCount =
+        kHookWindowBytes / sizeof(std::uint64_t);
+    std::array<std::atomic<std::uint64_t>, kWordCount> words{};
+    std::atomic<bool> captured{false};
+
+    void Clear() noexcept {
+        for (auto& word : words) {
+            word.store(0, std::memory_order_relaxed);
+        }
+        captured.store(false, std::memory_order_release);
+    }
+
+    void Store(const std::array<std::uint8_t, kHookWindowBytes>& bytes) noexcept {
+        for (std::size_t i = 0; i < kWordCount; ++i) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, bytes.data() + i * sizeof(word), sizeof(word));
+            words[i].store(word, std::memory_order_relaxed);
+        }
+        captured.store(true, std::memory_order_release);
+    }
+
+    bool Matches(const std::array<std::uint8_t, kHookWindowBytes>& bytes) const noexcept {
+        for (std::size_t i = 0; i < kWordCount; ++i) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, bytes.data() + i * sizeof(word), sizeof(word));
+            if (words[i].load(std::memory_order_acquire) != word) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::array<std::uint8_t, kHookWindowBytes> Load() const noexcept {
+        std::array<std::uint8_t, kHookWindowBytes> bytes{};
+        for (std::size_t i = 0; i < kWordCount; ++i) {
+            const std::uint64_t word = words[i].load(std::memory_order_acquire);
+            std::memcpy(bytes.data() + i * sizeof(word), &word, sizeof(word));
+        }
+        return bytes;
+    }
+};
+
+HookWindowSnapshot g_present_hook_window{};
+HookWindowSnapshot g_resize_hook_window{};
+std::atomic<unsigned long long> s_present_install_tick{0};
+// Sibling-vtable mode: the owned hook targets the real dxgi function while
+// the live vtable slot intentionally points at a foreign proxy wrapper
+// (SCSKiller-style vtable patching). The vtable-slot equality checks are
+// relaxed for that slot while this is set; the per-frame byte snapshot at
+// the real function remains the integrity guard.
+std::atomic<bool> g_present_sibling_mode{false};
+std::atomic<bool> g_resize_sibling_mode{false};
+// Base-vtable redirect (SCSKiller 1.4+): presents enter through the proxy's
+// wrapper, which calls the original implementation without ever executing the
+// patched entry bytes of the real dxgi function, so an entry hook there never
+// fires. Writing the hooked address back into the game's base vtable slot 8
+// routes every present through the owned detour. The slot is re-asserted per
+// frame with the same patch-war valve as the byte repairs.
+std::atomic<void**> g_base_vtable_slot{nullptr};
+std::atomic<void*> g_base_vtable_expected{nullptr};
+struct HookRepairState {
+    unsigned int repairs = 0;
+    unsigned long long window_start = 0;
+    bool gave_up = false;
+    bool logged = false;
+};
+HookRepairState g_hook_repair_state{};
 // A permanently modified DXGI target (for example an overlay trampoline) is
 // not safe to chain. Remember the rejected pair and the swap-chain instance
 // so a failed validation does not emit a log line and repeat PE mapping every
@@ -179,6 +282,8 @@ std::atomic<ID3D11Device*> g_successful_device = nullptr;
 std::atomic<unsigned long long> g_resource_generation = 1;
 std::atomic<unsigned long long> g_successful_generation = 0;
 std::atomic<int> g_preset = 3;
+std::atomic<float> g_edge_threshold{0.0f};
+std::atomic<bool> g_icon_stabilizer{false};
 std::atomic<unsigned long long> g_static_retry_after_tick = 0;
 std::atomic<unsigned long long> g_sized_retry_after_tick = 0;
 std::atomic<unsigned long long> g_hook_retry_after_tick = 0;
@@ -228,6 +333,18 @@ void PublishReplacementSuccess(IDXGISwapChain* swapchain,
     g_successful_generation.store(generation, std::memory_order_relaxed);
     g_successful_pass.store(swapchain != nullptr && device != nullptr && generation != 0,
                             std::memory_order_release);
+    // One-shot liveness proof: the first completed SMAA pass, whatever the
+    // DXGI ownership situation looks like.
+    static std::atomic<bool> s_first_apply_logged{false};
+    if (!s_first_apply_logged.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("smaa_first_apply_ok");
+    }
+    // ShadowScale: the game device is proven live; arm its native detours.
+    // NoteCapturedDevice self-gates to exactly one successful arming, so
+    // this per-success call site is safe and cheap.
+    if (device != nullptr) {
+        spatch::shadow_scale::NoteCapturedDevice(device);
+    }
 }
 
 void AdvanceResourceGeneration() noexcept {
@@ -434,14 +551,21 @@ bool OwnedHookBytesIntact() noexcept {
         g_resize_buffers_hook_target.load(std::memory_order_acquire);
     std::array<std::uint8_t, kOwnedHookPatchBytes> present_bytes{};
     std::array<std::uint8_t, kOwnedHookPatchBytes> resize_bytes{};
-    return ReadHookBytes(present_target, present_bytes) &&
-           ReadHookBytes(resize_target, resize_bytes) &&
-           g_present_hook_bytes.Matches(present_bytes) &&
+    const bool present_intact =
+        ReadHookBytes(present_target, present_bytes) &&
+        g_present_hook_bytes.Matches(present_bytes) &&
+        RedirectChainIntact(g_present_redirect_chain) &&
+        IsOwnedMinHookRedirect(present_target,
+                               reinterpret_cast<const void*>(&DetourPresent));
+    if (!present_intact) {
+        return false;
+    }
+    if (g_present_only_mode.load(std::memory_order_acquire)) {
+        return resize_target == nullptr;
+    }
+    return ReadHookBytes(resize_target, resize_bytes) &&
            g_resize_buffers_hook_bytes.Matches(resize_bytes) &&
-           RedirectChainIntact(g_present_redirect_chain) &&
            RedirectChainIntact(g_resize_redirect_chain) &&
-           IsOwnedMinHookRedirect(present_target,
-                                  reinterpret_cast<const void*>(&DetourPresent)) &&
            IsOwnedMinHookRedirect(resize_target,
                                   reinterpret_cast<const void*>(&DetourResizeBuffers));
 }
@@ -625,8 +749,11 @@ struct PipelineState {
     ComPtr<ID3D11Texture2D> multisample_source_texture;
     ComPtr<ID3D11Texture2D> output_backbuffer;
     ComPtr<ID3D11RenderTargetView> direct_output_srgb_rtv;
+    ComPtr<ID3D11RenderTargetView> direct_output_unorm_rtv;
     ComPtr<ID3D11Texture2D> output_texture;
     ComPtr<ID3D11RenderTargetView> output_srgb_rtv;
+    ComPtr<ID3D11ShaderResourceView> output_linear_srv;
+    ComPtr<ID3D11PixelShader> stabilizer_ps;
     ComPtr<ID3D11Texture2D> edges_texture;
     ComPtr<ID3D11RenderTargetView> edges_rtv;
     ComPtr<ID3D11ShaderResourceView> edges_srv;
@@ -677,6 +804,8 @@ HMODULE g_d3dcompiler_module = nullptr;
 D3DCompileFn g_d3d_compile = nullptr;
 
 struct ShaderBytecodeCache {
+    float threshold = -1.0f;
+    ComPtr<ID3DBlob> stabilizer_ps;
     ComPtr<ID3DBlob> edge_vs;
     ComPtr<ID3DBlob> edge_ps;
     ComPtr<ID3DBlob> blend_vs;
@@ -707,109 +836,15 @@ const char* GetPresetDefine() {
 std::string BuildShaderSource() {
     // Removed from cbuffer: blendFactor/padding (never read by any shader).
     // Removed from texture registers: colorTexGamma (t1), depthTex (t2),
-    // velocityTex (t3) — all declared but unreferenced. Registers t4-t7 are
-    // unchanged so the SRV binding arrays in ApplySmaa remain valid.
-    static const char* kHeader = R"SMAAHLSL(
-cbuffer SMAAConstants : register(b0) {
-    float4 rtMetrics;
-    float4 subsampleIndices;
-};
-
-#define SMAA_RT_METRICS rtMetrics
-#define SMAA_HLSL_4_1 1
-)SMAAHLSL";
-
-    static const char* kFooter = R"SMAAHLSL(
-Texture2D colorTex   : register(t0);
-Texture2D edgesTex   : register(t4);
-Texture2D blendTex   : register(t5);
-Texture2D areaTex    : register(t6);
-Texture2D searchTex  : register(t7);
-
-float2 FullscreenUV(uint vertex_id) {
-    return float2((vertex_id << 1) & 2, vertex_id & 2);
-}
-
-float4 FullscreenPosition(float2 uv) {
-    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-}
-
-struct EdgeVsOut {
-    float4 position : SV_POSITION;
-    float2 texcoord : TEXCOORD0;
-    float4 offset[3] : TEXCOORD1;
-};
-
-struct BlendVsOut {
-    float4 position : SV_POSITION;
-    float2 texcoord : TEXCOORD0;
-    float2 pixcoord : TEXCOORD1;
-    float4 offset[3] : TEXCOORD2;
-};
-
-struct NeighborhoodVsOut {
-    float4 position : SV_POSITION;
-    float2 texcoord : TEXCOORD0;
-    float4 offset : TEXCOORD1;
-};
-
-EdgeVsOut EdgeVS(uint vertex_id : SV_VertexID) {
-    EdgeVsOut output;
-    output.texcoord = FullscreenUV(vertex_id);
-    output.position = FullscreenPosition(output.texcoord);
-    SMAAEdgeDetectionVS(output.texcoord, output.offset);
-    return output;
-}
-
-float2 EdgePS(EdgeVsOut input) : SV_TARGET {
-    return SMAAColorEdgeDetectionPS(input.texcoord, input.offset, colorTex);
-}
-
-BlendVsOut BlendVS(uint vertex_id : SV_VertexID) {
-    BlendVsOut output;
-    output.texcoord = FullscreenUV(vertex_id);
-    output.position = FullscreenPosition(output.texcoord);
-    SMAABlendingWeightCalculationVS(output.texcoord, output.pixcoord, output.offset);
-    return output;
-}
-
-float4 BlendPS(BlendVsOut input) : SV_TARGET {
-    return SMAABlendingWeightCalculationPS(
-        input.texcoord,
-        input.pixcoord,
-        input.offset,
-        edgesTex,
-        areaTex,
-        searchTex,
-        subsampleIndices);
-}
-
-NeighborhoodVsOut NeighborhoodVS(uint vertex_id : SV_VertexID) {
-    NeighborhoodVsOut output;
-    output.texcoord = FullscreenUV(vertex_id);
-    output.position = FullscreenPosition(output.texcoord);
-    SMAANeighborhoodBlendingVS(output.texcoord, output.offset);
-    return output;
-}
-
-float4 NeighborhoodPS(NeighborhoodVsOut input) : SV_TARGET {
-    return SMAANeighborhoodBlendingPS(input.texcoord, input.offset, colorTex, blendTex);
-}
-    )SMAAHLSL";
-
-    std::string source;
-    std::size_t shader_size = 0;
-    for (const std::string_view chunk : kSmaaShaderSourceChunks) {
-        shader_size += chunk.size();
-    }
-    source.reserve(2048 + shader_size);
-    source.append(kHeader);
-    source.append(GetPresetDefine());
-    for (const std::string_view chunk : kSmaaShaderSourceChunks) {
-        source.append(chunk.data(), chunk.size());
-    }
-    source.append(kFooter);
-    return source;
+    // velocityTex (t3) - all declared but unreferenced. Registers t4-t7 are
+    // unchanged so the SRV binding arrays in ApplySmaa remain valid. The
+    // header/footer strings and assembly order live in SmaaRuntime.h so the
+    // tests can pin them.
+    const float edge_threshold = g_edge_threshold.load(std::memory_order_acquire);
+    return AssembleSmaaShaderSource(
+        GetPresetDefine(),
+        SmaaHasThresholdOverride(edge_threshold),
+        edge_threshold);
 }
 
 template <typename T>
@@ -877,8 +912,14 @@ bool CurrentSwapChainTargetsMatchOwnedPath() noexcept {
         !ReadSwapChainTargets(swapchain, present_target, resize_target)) {
         return false;
     }
-    return present_target == g_present_vtable_target.load(std::memory_order_acquire) &&
-           resize_target == g_resize_vtable_target.load(std::memory_order_acquire);
+    const bool present_ok = g_present_sibling_mode.load(std::memory_order_acquire) ||
+                            present_target ==
+                                g_present_vtable_target.load(std::memory_order_acquire);
+    const bool resize_ok = g_present_only_mode.load(std::memory_order_acquire) ||
+                           g_resize_sibling_mode.load(std::memory_order_acquire) ||
+                           resize_target ==
+                               g_resize_vtable_target.load(std::memory_order_acquire);
+    return present_ok && resize_ok;
 }
 
 // g_mutex must be held while either reset helper is called.
@@ -889,8 +930,10 @@ void ResetSizedResourcesLocked() {
     g_pipeline.source_texture.Reset();
     g_pipeline.multisample_source_texture.Reset();
     g_pipeline.direct_output_srgb_rtv.Reset();
+    g_pipeline.direct_output_unorm_rtv.Reset();
     g_pipeline.output_backbuffer.Reset();
     g_pipeline.output_srgb_rtv.Reset();
+    g_pipeline.output_linear_srv.Reset();
     g_pipeline.output_texture.Reset();
     g_pipeline.edges_rtv.Reset();
     g_pipeline.edges_srv.Reset();
@@ -947,16 +990,216 @@ bool RetainOwnedHookTarget(std::atomic<void*>& stored_target, const char* name) 
     return true;
 }
 
+// DXGI hook-target ownership (fight-club crash fix). Resolve the on-disk
+// owner of a swapchain method target without taking a loader reference: the
+// caller's live swapchain owns the module for this short discovery
+// transaction, and a failed retry must not leak one reference per attempt.
+// Separate from HookTargetGuard (which cannot grow a Win32 path API without
+// touching its .cpp); the pure accept/reject table lives in
+// hook_guard::IsFirstPartyDxgiOwner and is unit-tested there.
+bool GetDxgiTargetOwnerPath(const void* target, std::wstring& out) noexcept {
+    try {
+        out.clear();
+        HMODULE module = nullptr;
+        if (target == nullptr ||
+            !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(target),
+                                &module) ||
+            module == nullptr) {
+            return false;
+        }
+        std::wstring buffer(260, L'\0');
+        for (;;) {
+            const DWORD length = GetModuleFileNameW(
+                module, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (length == 0) {
+                return false;
+            }
+            if (length < buffer.size()) {
+                buffer.resize(length);
+                out = buffer;
+                return true;
+            }
+            if (buffer.size() >= 32768) {
+                return false;
+            }
+            buffer.resize(buffer.size() * 2);
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
+bool GetProcessExePath(std::wstring& out) noexcept {
+    try {
+        out.clear();
+        std::wstring buffer(260, L'\0');
+        for (;;) {
+            const DWORD length = GetModuleFileNameW(
+                nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (length == 0) {
+                return false;
+            }
+            if (length < buffer.size()) {
+                buffer.resize(length);
+                out = buffer;
+                return true;
+            }
+            if (buffer.size() >= 32768) {
+                return false;
+            }
+            buffer.resize(buffer.size() * 2);
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
+bool GetOsSystemDirectory(std::wstring& out) noexcept {
+    try {
+        out.clear();
+        std::wstring buffer(260, L'\0');
+        for (;;) {
+            const UINT length = GetSystemDirectoryW(
+                buffer.data(), static_cast<UINT>(buffer.size()));
+            if (length == 0) {
+                return false;
+            }
+            if (length < buffer.size()) {
+                buffer.resize(length);
+                out = buffer;
+                return true;
+            }
+            if (buffer.size() >= 32768) {
+                return false;
+            }
+            buffer.resize(buffer.size() * 2);
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
+void LogDxgiThirdPartyRejection(const char* name,
+                               const void* target,
+                               const std::wstring& owner_path) noexcept {
+    char narrow_owner[256]{};
+    if (!owner_path.empty()) {
+        const std::size_t chars =
+            owner_path.size() > 128 ? 128 : owner_path.size();
+        WideCharToMultiByte(CP_UTF8,
+                            0,
+                            owner_path.data(),
+                            static_cast<int>(chars),
+                            narrow_owner,
+                            static_cast<int>(sizeof(narrow_owner) - 1),
+                            nullptr,
+                            nullptr);
+    } else {
+        narrow_owner[0] = '?';
+        narrow_owner[1] = '\0';
+    }
+    log::ErrorF("smaa_hook_target_rejected name=%s reason=third_party_owner owner=%s "
+                "target=0x%p",
+                name,
+                narrow_owner,
+                target);
+}
+
 // DXGI swap-chain methods are discovered from a live COM vtable rather than a
 // fixed RVA in the game image, so Hooks.cpp's process-image guard cannot cover
 // them. Resolve the owning PE from each method address and compare the live
 // decoder window with that module's on-disk image immediately before creating
 // the detour. A private/unknown/modified trampoline is rejected instead of
 // chaining blindly into another overlay or a freed allocation.
+// Pinned third-party D3D11 proxies the user deliberately runs alongside the
+// game. SCSKiller (D3D12 proxy) hands the game its own swap-chain
+// implementation objects, so a strict first-party ownership check rejects
+// every DXGI target forever and SMAA can never attach. A proxy-owned target
+// is hookable when the owner file's on-disk SHA-256 is on this list AND the
+// live bytes still match that image (the pristine check right after this
+// gate). An updated proxy fails closed with a clear log line until the list
+// is extended.
+constexpr std::array<std::uint8_t, 32> kProxyShaSckiller132 = {
+    0x70, 0xE9, 0xA9, 0x50, 0x14, 0x1E, 0x42, 0x2F, 0x14, 0x2F, 0xD0, 0x7A,
+    0xD1, 0xC9, 0xBF, 0xBD, 0xC6, 0x63, 0x0B, 0x10, 0xE3, 0x26, 0x46, 0xDD,
+    0x1B, 0x91, 0x8F, 0x62, 0xB5, 0x86, 0xDB, 0x17};
+constexpr std::array<std::uint8_t, 32> kProxyShaSckiller143 = {
+    0x47, 0xBE, 0x3F, 0x5F, 0x53, 0x8C, 0xC5, 0x09, 0x76, 0xD8, 0xB6, 0xED,
+    0xCC, 0x61, 0x75, 0x74, 0x94, 0x11, 0x31, 0x91, 0xC1, 0x08, 0x34, 0x32,
+    0x8A, 0x3B, 0x2F, 0xA0, 0x9E, 0x8E, 0xD2, 0x03};
+
+bool IsAllowlistedThirdPartyProxy(const std::wstring& owner_path) noexcept {
+    try {
+        const std::filesystem::path path(owner_path);
+        const std::wstring leaf = path.filename().wstring();
+        if (_wcsicmp(leaf.c_str(), L"d3d11.dll") != 0) {
+            return false;
+        }
+        // One file, one verdict: cache the hash result so retry passes never
+        // re-hash a 1+ MB image every ten seconds.
+        static std::atomic<int> cached_verdict{-1};
+        const int cached = cached_verdict.load(std::memory_order_acquire);
+        if (cached >= 0) {
+            return cached == 1;
+        }
+        std::array<unsigned char, 32> hash{};
+        if (!ComputeSha256FromPath(path, hash)) {
+            cached_verdict.store(0, std::memory_order_release);
+            return false;
+        }
+        const bool allowlisted =
+            hash == kProxyShaSckiller132 || hash == kProxyShaSckiller143;
+        if (!allowlisted) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_acq_rel)) {
+                char hex[65]{};
+                static const char* kHex = "0123456789ABCDEF";
+                for (std::size_t i = 0; i < hash.size(); ++i) {
+                    hex[i * 2] = kHex[hash[i] >> 4];
+                    hex[i * 2 + 1] = kHex[hash[i] & 0xF];
+                }
+                log::WarnF("smaa_third_party_proxy_unrecognized name=d3d11.dll "
+                           "sha256=%s; update the SPatch proxy allowlist",
+                           hex);
+            }
+        }
+        cached_verdict.store(allowlisted ? 1 : 0, std::memory_order_release);
+        return allowlisted;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool VerifyHookTarget(const void* target,
                       const char* name,
                       hook_guard::Guard& guard,
                       bool report_failure = true) {
+    // Ownership gate first: a third-party dxgi.dll matches its own disk
+    // image, so the pristine-bytes check below cannot catch it. Refuse to
+    // link the detour into foreign Present-chain code and stay fail-open on
+    // stock AA instead. Hash-pinned user proxies (SCSKiller) are the one
+    // exception: their disk image is verified, so hooking their swap-chain
+    // implementation is as auditable as the system dll.
+    {
+        std::wstring owner_path;
+        std::wstring exe_path;
+        std::wstring system_dir;
+        const bool owner_known = GetDxgiTargetOwnerPath(target, owner_path) &&
+                                 GetProcessExePath(exe_path) &&
+                                 GetOsSystemDirectory(system_dir);
+        if (!owner_known ||
+            (!hook_guard::IsFirstPartyDxgiOwner(owner_path, exe_path,
+                                               system_dir) &&
+             !IsAllowlistedThirdPartyProxy(owner_path))) {
+            if (report_failure) {
+                LogDxgiThirdPartyRejection(name, target, owner_path);
+            }
+            return false;
+        }
+    }
+
     hook_guard::Result initialize_result;
     if (!guard.InitializeForAddress(target, &initialize_result)) {
         if (report_failure) {
@@ -995,16 +1238,18 @@ void RefreshHookOwnershipState() {
         g_present_hook_target.load(std::memory_order_acquire) != nullptr;
     const bool owns_resize =
         g_resize_buffers_hook_target.load(std::memory_order_acquire) != nullptr;
+    const bool present_only = g_present_only_mode.load(std::memory_order_acquire);
     const bool owns_hook = owns_present || owns_resize;
     g_any_hook_retained.store(owns_hook, std::memory_order_release);
-    if (!owns_present || !owns_resize) {
+    if (!owns_present || (!owns_resize && !present_only)) {
         MarkReplacementUnavailable();
     }
 }
 
 bool HasCompleteHookPair() noexcept {
     return g_present_hook_target.load(std::memory_order_acquire) != nullptr &&
-           g_resize_buffers_hook_target.load(std::memory_order_acquire) != nullptr;
+           (g_resize_buffers_hook_target.load(std::memory_order_acquire) != nullptr ||
+            g_present_only_mode.load(std::memory_order_acquire));
 }
 
 bool CaptureNewHookBytesLocked(void* target,
@@ -1023,13 +1268,15 @@ bool CaptureNewHookBytesLocked(void* target,
 }
 
 void PublishOwnedHookBytesValidityLocked() noexcept {
+    const bool present_only = g_present_only_mode.load(std::memory_order_acquire);
     const bool complete =
         g_present_hook_bytes_captured.load(std::memory_order_acquire) &&
-        g_resize_hook_bytes_captured.load(std::memory_order_acquire) &&
         g_present_vtable_target.load(std::memory_order_acquire) != nullptr &&
-        g_resize_vtable_target.load(std::memory_order_acquire) != nullptr &&
         RedirectChainIntact(g_present_redirect_chain) &&
-        RedirectChainIntact(g_resize_redirect_chain);
+        (present_only ||
+         (g_resize_hook_bytes_captured.load(std::memory_order_acquire) &&
+          g_resize_vtable_target.load(std::memory_order_acquire) != nullptr &&
+          RedirectChainIntact(g_resize_redirect_chain)));
     g_owned_hook_bytes_valid.store(complete, std::memory_order_release);
 }
 
@@ -1094,14 +1341,24 @@ bool CompileShader(const std::string& source,
 // synchronously invoke D3DCompile.
 bool PrepareShaderBytecodeLocked() {
     const int preset = g_preset.load(std::memory_order_acquire);
-    if (g_shader_bytecode.attempted && g_shader_bytecode.preset == preset) {
+    const float threshold = g_edge_threshold.load(std::memory_order_acquire);
+    if (g_shader_bytecode.attempted && g_shader_bytecode.preset == preset &&
+        g_shader_bytecode.threshold == threshold) {
         return g_shader_bytecode.ready;
     }
 
     const std::string source = BuildShaderSource();
     ShaderBytecodeCache pending;
     pending.preset = preset;
+    pending.threshold = threshold;
     pending.attempted = true;
+    // The icon-stabilizer source is independent of the SMAA preset/threshold;
+    // it is compiled in the same bootstrap pass so Present never invokes
+    // D3DCompile.
+    std::string stabilizer_source;
+    for (const std::string_view chunk : kStabilizerShaderSourceChunks) {
+        stabilizer_source.append(chunk.data(), chunk.size());
+    }
     if (!CompileShader(source, "EdgeVS", "vs_5_0", pending.edge_vs.GetAddressOf()) ||
         !CompileShader(source, "EdgePS", "ps_5_0", pending.edge_ps.GetAddressOf()) ||
         !CompileShader(source, "BlendVS", "vs_5_0", pending.blend_vs.GetAddressOf()) ||
@@ -1113,18 +1370,27 @@ bool PrepareShaderBytecodeLocked() {
         !CompileShader(source,
                        "NeighborhoodPS",
                        "ps_5_0",
-                       pending.neighborhood_ps.GetAddressOf())) {
+                       pending.neighborhood_ps.GetAddressOf()) ||
+        !CompileShader(stabilizer_source,
+                       "IconStabilizerPS",
+                       "ps_5_0",
+                       pending.stabilizer_ps.GetAddressOf())) {
         pending = {};
         pending.preset = preset;
+        pending.threshold = threshold;
         pending.attempted = true;
         g_shader_bytecode = std::move(pending);
-        log::ErrorF("smaa_shader_precompile_fail preset=%d", preset);
+        log::ErrorF("smaa_shader_precompile_fail preset=%d threshold=%s",
+                    preset,
+                    threshold > 0.0f ? "override" : "preset");
         return false;
     }
 
     pending.ready = true;
     g_shader_bytecode = std::move(pending);
-    log::InfoF("smaa_shader_precompile_ready preset=%d", preset);
+    log::InfoF("smaa_shader_precompile_ready preset=%d edge_threshold=%.3f",
+               preset,
+               threshold);
     return true;
 }
 
@@ -1185,7 +1451,9 @@ bool EnsureStaticResources(ID3D11Device* device) {
 
     const bool result = [&]() -> bool {
     if (!g_shader_bytecode.ready ||
-        g_shader_bytecode.preset != g_preset.load(std::memory_order_acquire)) {
+        g_shader_bytecode.preset != g_preset.load(std::memory_order_acquire) ||
+        g_shader_bytecode.threshold !=
+            g_edge_threshold.load(std::memory_order_acquire)) {
         log::Error("smaa_static_resources_fail reason=shader_bytecode_unavailable");
         return false;
     }
@@ -1229,6 +1497,14 @@ bool EnsureStaticResources(ID3D11Device* device) {
                                          g_shader_bytecode.neighborhood_ps->GetBufferSize(),
                                          nullptr,
                                          g_pipeline.neighborhood_ps.GetAddressOf()))) {
+        return false;
+    }
+
+    if (FAILED(device->CreatePixelShader(
+            g_shader_bytecode.stabilizer_ps->GetBufferPointer(),
+            g_shader_bytecode.stabilizer_ps->GetBufferSize(),
+            nullptr,
+            g_pipeline.stabilizer_ps.GetAddressOf()))) {
         return false;
     }
 
@@ -1370,6 +1646,21 @@ bool EnsureStaticResources(ID3D11Device* device) {
     return result;
 }
 
+// Rate-capped (5 s) stage trace for the SMAA pass: names the first failing
+// step so a foreign D3D implementation can be diagnosed from the log alone.
+__declspec(noinline) void SmaaFailTrace(const char* stage) noexcept {
+    static std::atomic<unsigned long long> s_last_trace{0};
+    unsigned long long last = s_last_trace.load(std::memory_order_relaxed);
+    const unsigned long long now = GetTickCount64();
+    if (now - last < 5000 ||
+        !s_last_trace.compare_exchange_strong(last, now,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+        return;
+    }
+    log::WarnF("smaa_pass_stage_failed stage=%s", stage);
+}
+
 bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
     ActiveSmaaPass* const active_pass = g_active_smaa_pass;
     if (active_pass == nullptr) {
@@ -1397,7 +1688,8 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
     if (retry_after != 0 && now < retry_after) {
         return false;
     }
-    const auto fail_with_backoff = []() {
+    const auto fail_with_backoff = [](const char* stage) {
+        SmaaFailTrace(stage);
         ResetSizedResourcesLocked();
         g_sized_retry_after_tick.store(GetTickCount64() + 1000, std::memory_order_relaxed);
         return false;
@@ -1406,7 +1698,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
     active_pass->backbuffer.Reset();
     if (FAILED(swapchain->GetBuffer(
             0, IID_PPV_ARGS(active_pass->backbuffer.GetAddressOf())))) {
-        return fail_with_backoff();
+        return fail_with_backoff("get_buffer");
     }
 
     D3D11_TEXTURE2D_DESC bb_desc{};
@@ -1421,7 +1713,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
     // constant-buffer fields; fail open and let the next Present retry.
     if (width == 0 || height == 0 || typeless_format == DXGI_FORMAT_UNKNOWN ||
         linear_format == DXGI_FORMAT_UNKNOWN || srgb_format == DXGI_FORMAT_UNKNOWN) {
-        return fail_with_backoff();
+        return fail_with_backoff("backbuffer_format");
     }
 
     if (g_pipeline.owner_device.Get() == device &&
@@ -1434,6 +1726,8 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
         g_pipeline.output_backbuffer.Get() == active_pass->backbuffer.Get() &&
         (g_pipeline.direct_output_srgb_rtv != nullptr ||
          (g_pipeline.output_texture != nullptr && g_pipeline.output_srgb_rtv != nullptr)) &&
+        g_pipeline.direct_output_unorm_rtv != nullptr &&
+        g_pipeline.output_texture != nullptr && g_pipeline.output_linear_srv != nullptr &&
         g_pipeline.edges_texture != nullptr && g_pipeline.blend_texture != nullptr &&
         g_pipeline.stencil_texture != nullptr && g_pipeline.stencil_dsv != nullptr) {
         g_sized_resources_ready.store(true);
@@ -1455,7 +1749,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
     source_desc.Usage = D3D11_USAGE_DEFAULT;
     source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(device->CreateTexture2D(&source_desc, nullptr, g_pipeline.source_texture.GetAddressOf()))) {
-        return fail_with_backoff();
+        return fail_with_backoff("create_source");
     }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC source_srv_desc{};
@@ -1466,14 +1760,14 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
             g_pipeline.source_texture.Get(),
             &source_srv_desc,
             g_pipeline.source_linear_srv.GetAddressOf()))) {
-        return fail_with_backoff();
+        return fail_with_backoff("source_srv_linear");
     }
     source_srv_desc.Format = srgb_format;
     if (FAILED(device->CreateShaderResourceView(
             g_pipeline.source_texture.Get(),
             &source_srv_desc,
             g_pipeline.source_srgb_srv.GetAddressOf()))) {
-        return fail_with_backoff();
+        return fail_with_backoff("source_srv_srgb");
     }
 
     if (bb_desc.SampleDesc.Count > 1) {
@@ -1486,7 +1780,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
                 &multisample_source_desc,
                 nullptr,
                 g_pipeline.multisample_source_texture.GetAddressOf()))) {
-            return fail_with_backoff();
+            return fail_with_backoff("create_msaa_source");
         }
     }
 
@@ -1499,23 +1793,59 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
         output_rtv_desc.Texture2D.MipSlice = 0;
     }
     // Feature-level 11 implementations may permit the UNORM swap-chain buffer
-    // to be viewed as its sRGB twin. Prefer that zero-copy path, but retain a
-    // typeless intermediate fallback for runtimes that reject the cast.
+    // to be viewed as its sRGB twin. Prefer that zero-copy path for the
+    // neighborhood blend, but retain a typeless intermediate for runtimes
+    // that reject the cast. The icon-stabilizer pass always needs the typeless
+    // intermediate (as its source) plus a UNORM view of the swap-chain buffer
+    // (as its write target, reading stored gamma values).
     g_pipeline.output_backbuffer = active_pass->backbuffer;
     if (FAILED(device->CreateRenderTargetView(
             active_pass->backbuffer.Get(),
             &output_rtv_desc,
             g_pipeline.direct_output_srgb_rtv.GetAddressOf()))) {
-        D3D11_TEXTURE2D_DESC output_desc = source_desc;
-        output_desc.SampleDesc = bb_desc.SampleDesc;
-        output_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(device->CreateTexture2D(
-                &output_desc, nullptr, g_pipeline.output_texture.GetAddressOf())) ||
-            FAILED(device->CreateRenderTargetView(g_pipeline.output_texture.Get(),
-                                                   &output_rtv_desc,
-                                                   g_pipeline.output_srgb_rtv.GetAddressOf()))) {
-            return fail_with_backoff();
-        }
+        // Optional; the neighborhood blend falls back to the intermediate.
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC output_unorm_rtv_desc{};
+    output_unorm_rtv_desc.Format = linear_format;
+    if (bb_desc.SampleDesc.Count > 1) {
+        output_unorm_rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+    } else {
+        output_unorm_rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        output_unorm_rtv_desc.Texture2D.MipSlice = 0;
+    }
+    if (FAILED(device->CreateRenderTargetView(
+            active_pass->backbuffer.Get(),
+            &output_unorm_rtv_desc,
+            g_pipeline.direct_output_unorm_rtv.GetAddressOf()))) {
+        return fail_with_backoff("backbuffer_unorm_rtv");
+    }
+    D3D11_TEXTURE2D_DESC output_desc = source_desc;
+    output_desc.SampleDesc = bb_desc.SampleDesc;
+    // SHADER_RESOURCE is mandatory for the output SRV below; spec-strict D3D
+    // implementations (SCSKiller's D3D11-on-D3D12 layer) reject the view when
+    // the texture was created with the render-target flag alone.
+    output_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(
+            &output_desc, nullptr, g_pipeline.output_texture.GetAddressOf())) ||
+        FAILED(device->CreateRenderTargetView(g_pipeline.output_texture.Get(),
+                                               &output_rtv_desc,
+                                               g_pipeline.output_srgb_rtv.GetAddressOf()))) {
+        return fail_with_backoff("create_output");
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC output_srv_desc{};
+    output_srv_desc.Format = linear_format;
+    if (bb_desc.SampleDesc.Count > 1) {
+        output_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    } else {
+        output_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        output_srv_desc.Texture2D.MostDetailedMip = 0;
+        output_srv_desc.Texture2D.MipLevels = 1;
+    }
+    if (FAILED(device->CreateShaderResourceView(
+            g_pipeline.output_texture.Get(),
+            &output_srv_desc,
+            g_pipeline.output_linear_srv.GetAddressOf()))) {
+        return fail_with_backoff("output_srv");
     }
 
     D3D11_TEXTURE2D_DESC edge_desc{};
@@ -1532,7 +1862,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
             g_pipeline.edges_texture.Get(), nullptr, g_pipeline.edges_rtv.GetAddressOf())) ||
         FAILED(device->CreateShaderResourceView(
             g_pipeline.edges_texture.Get(), nullptr, g_pipeline.edges_srv.GetAddressOf()))) {
-        return fail_with_backoff();
+        return fail_with_backoff("edges_resources");
     }
 
     D3D11_TEXTURE2D_DESC blend_desc{};
@@ -1549,7 +1879,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
             g_pipeline.blend_texture.Get(), nullptr, g_pipeline.blend_rtv.GetAddressOf())) ||
         FAILED(device->CreateShaderResourceView(
             g_pipeline.blend_texture.Get(), nullptr, g_pipeline.blend_srv.GetAddressOf()))) {
-        return fail_with_backoff();
+        return fail_with_backoff("blend_resources");
     }
 
     D3D11_TEXTURE2D_DESC stencil_desc{};
@@ -1565,7 +1895,7 @@ bool EnsureSizedResources(ID3D11Device* device, IDXGISwapChain* swapchain) {
             &stencil_desc, nullptr, g_pipeline.stencil_texture.GetAddressOf())) ||
         FAILED(device->CreateDepthStencilView(
             g_pipeline.stencil_texture.Get(), nullptr, g_pipeline.stencil_dsv.GetAddressOf()))) {
-        return fail_with_backoff();
+        return fail_with_backoff("stencil_resources");
     }
 
     g_pipeline.width = width;
@@ -1948,6 +2278,9 @@ bool CleanupActiveSmaaPass() noexcept {
         }
     }
 
+    if (!cleanup_ok) {
+        SmaaFailTrace("pass_cleanup_uncertain");
+    }
     if (pass->mutex_locked && pass->mutex != nullptr) {
         pass->mutex->unlock();
         pass->mutex_locked = false;
@@ -2042,6 +2375,7 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
     active_pass->device.Attach(RetainSlotValue<ID3D11Device>(g_device_slot));
     active_pass->context.Attach(RetainSlotValue<ID3D11DeviceContext>(g_context_slot));
     if (active_pass->device == nullptr || active_pass->context == nullptr) {
+        SmaaFailTrace("device_context_slots");
         (void)CleanupActiveSmaaPass();
         return false;
     }
@@ -2051,6 +2385,7 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
             IID_PPV_ARGS(active_pass->swapchain_device.GetAddressOf()))) ||
         active_pass->context_device.Get() != active_pass->device.Get() ||
         active_pass->swapchain_device.Get() != active_pass->device.Get()) {
+        SmaaFailTrace("device_identity");
         (void)CleanupActiveSmaaPass();
         return false;
     }
@@ -2059,8 +2394,13 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
     g_mutex.lock();
     active_pass->mutex_locked = true;
 
-    if (!EnsureStaticResources(active_pass->device.Get()) ||
-        !EnsureSizedResources(active_pass->device.Get(), swapchain)) {
+    if (!EnsureStaticResources(active_pass->device.Get())) {
+        SmaaFailTrace("static_resources");
+        (void)CleanupActiveSmaaPass();
+        return false;
+    }
+    if (!EnsureSizedResources(active_pass->device.Get(), swapchain)) {
+        // EnsureSizedResources already traced its failing stage.
         (void)CleanupActiveSmaaPass();
         return false;
     }
@@ -2102,6 +2442,7 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
     active_pass->source_snapshot_valid = active_pass->source_snapshot != nullptr;
 
     if (!UpdateConstants(active_pass->context.Get(), bb_desc.Width, bb_desc.Height)) {
+        SmaaFailTrace("update_constants");
         (void)CleanupActiveSmaaPass();
         return false;
     }
@@ -2114,7 +2455,7 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
     context->ClearDepthStencilView(
         g_pipeline.stencil_dsv.Get(), D3D11_CLEAR_STENCIL, 1.0f, 0);
 
-    // Pass 1 – Edge detection. Only colorTex (t0) is needed; the former t1
+    // Pass 1: edge detection. Only colorTex (t0) is needed; the former t1
     // (colorTexGamma) slot has been removed as it was never read by EdgePS.
     {
         context->VSSetShader(g_pipeline.edge_vs.Get(), nullptr, 0);
@@ -2131,7 +2472,7 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
         context->Draw(3, 0);
     }
 
-    // Pass 2 – Blend weight calculation. edgesTex=t4, areaTex=t6, searchTex=t7.
+    // Pass 2: blend weight calculation. edgesTex=t4, areaTex=t6, searchTex=t7.
     {
         context->VSSetShader(g_pipeline.blend_vs.Get(), nullptr, 0);
         context->PSSetShader(g_pipeline.blend_ps.Get(), nullptr, 0);
@@ -2153,19 +2494,27 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
         context->Draw(3, 0);
     }
 
-    // Pass 3 – Neighborhood blending. colorTex=t0, blendTex=t5.
+    // Pass 3: neighborhood blending. colorTex=t0, blendTex=t5.
+    // With the icon stabilizer enabled the blend result must land in the
+    // typeless intermediate (never directly on the backbuffer) so the
+    // stabilizer pass has the final word over the frame.
+    const bool assist_pass =
+        g_icon_stabilizer.load(std::memory_order_acquire) &&
+        g_pipeline.stabilizer_ps != nullptr &&
+        bb_desc.SampleDesc.Count == 1;
     {
         context->VSSetShader(g_pipeline.neighborhood_vs.Get(), nullptr, 0);
         context->PSSetShader(g_pipeline.neighborhood_ps.Get(), nullptr, 0);
         ID3D11SamplerState* const sampler = g_pipeline.linear_sampler.Get();
         context->PSSetSamplers(0, 1, &sampler);
         context->OMSetDepthStencilState(g_pipeline.depth_state.Get(), 0);
-        ID3D11RenderTargetView* const rtv = g_pipeline.direct_output_srgb_rtv
-            ? g_pipeline.direct_output_srgb_rtv.Get()
-            : g_pipeline.output_srgb_rtv.Get();
+        ID3D11RenderTargetView* const rtv =
+            (!assist_pass && g_pipeline.direct_output_srgb_rtv)
+                ? g_pipeline.direct_output_srgb_rtv.Get()
+                : g_pipeline.output_srgb_rtv.Get();
         context->OMSetRenderTargets(1, &rtv, nullptr);
         active_pass->backbuffer_write_started =
-            g_pipeline.direct_output_srgb_rtv != nullptr;
+            !assist_pass && g_pipeline.direct_output_srgb_rtv != nullptr;
         ID3D11ShaderResourceView* srvs[8] = {
             g_pipeline.source_srgb_srv.Get(), nullptr, nullptr, nullptr,
             nullptr, g_pipeline.blend_srv.Get(), nullptr, nullptr};
@@ -2173,10 +2522,31 @@ bool ApplySmaa(IDXGISwapChain* swapchain,
         context->Draw(3, 0);
     }
 
+    if (assist_pass) {
+        // Pass 4: icon stabilizer. Reads the blended frame as stored gamma
+        // values and writes it back the same way. Its contrast-gated tent
+        // filter only touches the high-frequency band (small pulsing world
+        // icons and mission markers) and passes everything else through
+        // untouched.
+        context->VSSetShader(g_pipeline.neighborhood_vs.Get(), nullptr, 0);
+        context->PSSetShader(g_pipeline.stabilizer_ps.Get(), nullptr, 0);
+        ID3D11SamplerState* const sampler = g_pipeline.linear_sampler.Get();
+        context->PSSetSamplers(0, 1, &sampler);
+        context->OMSetDepthStencilState(g_pipeline.depth_state.Get(), 0);
+        ID3D11RenderTargetView* const rtv = g_pipeline.direct_output_unorm_rtv.Get();
+        context->OMSetRenderTargets(1, &rtv, nullptr);
+        active_pass->backbuffer_write_started = true;
+        ID3D11ShaderResourceView* srvs[8] = {
+            g_pipeline.output_linear_srv.Get(), nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr};
+        context->PSSetShaderResources(0, 8, srvs);
+        context->Draw(3, 0);
+    }
+
     ID3D11ShaderResourceView* null_srvs[8] = {};
     context->PSSetShaderResources(0, 8, null_srvs);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    if (!g_pipeline.direct_output_srgb_rtv) {
+    if (!assist_pass && !g_pipeline.direct_output_srgb_rtv) {
         active_pass->backbuffer_write_started = true;
         context->CopyResource(active_pass->backbuffer.Get(), g_pipeline.output_texture.Get());
     }
@@ -2306,7 +2676,208 @@ bool ApplySmaaWithCppGuard(IDXGISwapChain* swapchain,
     }
 }
 
+// R6 custom frame limiter (RTSS-style pacing in the Present detour).
+// ---------------------------------------------------------------------------
+namespace {
+
+std::atomic<bool> g_frame_limiter_enabled{false};
+std::atomic<float> g_frame_limiter_fps{0.0f};
+std::atomic<unsigned long long> g_frame_limiter_paced{0};
+
+// Per-thread schedule anchor: Present is called on the render thread, and a
+// per-thread anchor keeps multi-swapchain or nested calls from corrupting
+// each other's schedules.
+thread_local double t_limiter_previous_seconds = 0.0;
+thread_local bool t_limiter_have_previous = false;
+
+// One persistent high-resolution timer per render thread, created lazily and
+// closed when the thread exits. RTSS keeps its timer for the process lifetime;
+// recreating a handle every frame costs four syscalls per present for nothing.
+struct FrameLimiterTimer {
+    HANDLE handle = nullptr;
+    FrameLimiterTimer() {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION lands on 10.0.1803+; on older
+        // systems the flag is ignored and the timer degrades to the classic
+        // ~15.6 ms granularity, which the spin tail then covers - the limiter
+        // stays correct, just less power-friendly. A total failure falls back
+        // to Sleep inside WaitSeconds.
+        handle = CreateWaitableTimerExW(nullptr, nullptr,
+                                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_ALL_ACCESS);
+    }
+    ~FrameLimiterTimer() {
+        if (handle != nullptr) {
+            CloseHandle(handle);
+        }
+    }
+};
+
+void WaitSeconds(double wait_seconds) noexcept {
+    if (wait_seconds <= 0.0) {
+        return;
+    }
+    static thread_local FrameLimiterTimer timer;
+    if (timer.handle != nullptr) {
+        LARGE_INTEGER due{};
+        // Negative = relative time, in 100 ns units.
+        due.QuadPart = -static_cast<LONGLONG>(wait_seconds * 10000000.0);
+        if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer.handle, INFINITE);
+            return;
+        }
+    }
+    // Fallback without a usable timer handle: a Sleep of the whole wait minus
+    // one millisecond. Sleep(0) would yield without waiting, so guard it.
+    const DWORD ms = static_cast<DWORD>(wait_seconds * 1000.0);
+    if (ms > 0) {
+        Sleep(ms - 1);
+    }
+}
+
+void SpinUntil(const LARGE_INTEGER& qpc_target) noexcept {
+    LARGE_INTEGER now{};
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= qpc_target.QuadPart) {
+            return;
+        }
+        YieldProcessor();
+    }
+}
+
+void MaybeWaitFrameLimiter() noexcept {
+    if (!g_frame_limiter_enabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    const float fps = g_frame_limiter_fps.load(std::memory_order_acquire);
+    if (!(fps > 0.0f)) {
+        return;
+    }
+    const double interval = frame_limiter::FrameLimiterIntervalSeconds(fps);
+    if (!(interval > 0.0)) {
+        return;
+    }
+    LARGE_INTEGER frequency{};
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+        return;
+    }
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    const double now =
+        static_cast<double>(now_qpc.QuadPart) /
+        static_cast<double>(frequency.QuadPart);
+    const frame_limiter::FrameLimiterPlan plan = frame_limiter::PlanFrame(
+        now, t_limiter_previous_seconds, t_limiter_have_previous, interval);
+    t_limiter_have_previous = true;
+    t_limiter_previous_seconds = plan.next_previous;
+    if (!plan.paced) {
+        return;
+    }
+    if (plan.wait_seconds > 0.0) {
+        WaitSeconds(plan.wait_seconds);
+    }
+    // Spin the tail for sub-millisecond evenness.
+    LARGE_INTEGER target_qpc{};
+    target_qpc.QuadPart = now_qpc.QuadPart +
+        static_cast<LONGLONG>(plan.wait_seconds * frequency.QuadPart) +
+        static_cast<LONGLONG>(frame_limiter::kSpinTailSeconds *
+                              frequency.QuadPart);
+    SpinUntil(target_qpc);
+    g_frame_limiter_paced.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+// Present-only fallback: the game resized its buffers while our ResizeBuffers
+// detour could not be installed (a third-party overlay owns that function).
+// Detect the new descriptor here, BEFORE any SMAA work could touch resources
+// built for the old size, and run the same teardown the resize detour runs.
+// The descriptor compare and cache write happen under g_mutex so a racing
+// TEST-probe Present can never act on a torn or stale descriptor. The mutex
+// is uncontended in practice (render thread owns normal Presents) and the
+// fast path holds it only for the compare. The SEH finally mirrors
+// DetourResizeBuffers so a fault between lock and unlock can neither leak the
+// mutex nor propagate into the game.
+bool TryLockMutexNoExcept() noexcept {
+    try {
+        g_mutex.lock();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void MaybeRebuildAfterPresentOnlyResize(IDXGISwapChain* swapchain) noexcept {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapchain->GetDesc(&desc))) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("smaa_present_only_rebuild_skipped reason=get_desc_failed");
+        }
+        return;
+    }
+    if (!TryLockMutexNoExcept()) {
+        // Lock contention: re-check next frame.
+        static std::atomic<bool> logged_lock{false};
+        if (!logged_lock.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("smaa_present_only_rebuild_skipped reason=mutex_contention");
+        }
+        return;
+    }
+    if (g_present_only_desc_valid.load(std::memory_order_acquire) &&
+        desc.BufferDesc.Width == g_present_only_desc.BufferDesc.Width &&
+        desc.BufferDesc.Height == g_present_only_desc.BufferDesc.Height &&
+        desc.BufferDesc.Format == g_present_only_desc.BufferDesc.Format &&
+        desc.BufferCount == g_present_only_desc.BufferCount) {
+        g_mutex.unlock();
+        return;
+    }
+    // Descriptor changed (or first frame). Run the resize-detour preparation.
+    // The mutex is already held, so BeginResizePreparation's steps are
+    // inlined: it would deadlock locking the non-recursive mutex again, and
+    // its side effects must only run on a real descriptor change, not once
+    // per frame (it clears the rejected-target cache and re-arms discovery).
+    if (!g_hook_install_allowed.load(std::memory_order_acquire) ||
+        !IsOurSwapChain(swapchain)) {
+        g_mutex.unlock();
+        static std::atomic<bool> logged_gate{false};
+        if (!logged_gate.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("smaa_present_only_rebuild_skipped reason=gate_closed");
+        }
+        return;
+    }
+    IncrementDiagnostic(g_resize_count);
+    ClearRejectedTargetPair();
+    MarkHookDiscoveryNeeded();
+    bool rebuilt = false;
+    __try {
+        __try {
+            PrepareResizeBuffersLocked(swapchain);
+            g_present_only_desc = desc;
+            g_present_only_desc_valid.store(true, std::memory_order_release);
+            rebuilt = true;
+        } __finally {
+            g_mutex.unlock();
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        MarkReplacementUnavailable();
+        return;
+    }
+    if (rebuilt) {
+        log::InfoF("smaa_present_only_resize width=%u height=%u buffers=%u format=%u",
+                   desc.BufferDesc.Width,
+                   desc.BufferDesc.Height,
+                   desc.BufferCount,
+                   static_cast<unsigned>(desc.BufferDesc.Format));
+    }
+}
+
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT flags) {
+    // R6: pace real presents before any other work. TEST calls are status
+    // probes, not frames, and must not advance the schedule.
+    if ((flags & DXGI_PRESENT_TEST) == 0) {
+        MaybeWaitFrameLimiter();
+    }
     const bool active = EnterHookCall(g_present_active_calls);
     const PresentFn original = g_present_original;
     if (!active) {
@@ -2316,7 +2887,27 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* swapchain, UINT sync_int
         LeaveHookCall(g_present_active_calls);
         return E_FAIL;
     }
-    IncrementDiagnostic(g_present_count);
+    // Unconditional (not IncrementDiagnostic): this counter is the bypass
+    // watchdog's ground truth and must advance even in final-release builds
+    // where the other diagnostic counters are compiled out.
+    g_present_count.fetch_add(1, std::memory_order_relaxed);
+    {
+        // Rate-capped liveness proof (60 s): the unambiguous ground truth
+        // that presents flow through this detour, regardless of what any
+        // watchdog inferred. Failure traces below stay at 5 s.
+        static std::atomic<unsigned long long> s_last_alive_log{0};
+        unsigned long long alive_last = s_last_alive_log.load(std::memory_order_relaxed);
+        const unsigned long long alive_now = GetTickCount64();
+        if (alive_now - alive_last >= 60000 &&
+            s_last_alive_log.compare_exchange_strong(alive_last, alive_now,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+            log::InfoF("smaa_present_alive frames=%llu",
+                       static_cast<unsigned long long>(
+                           g_present_count.load(std::memory_order_relaxed)));
+        }
+    }
+    spatch::shadow_scale::NoteFrame();
     HRESULT result = E_FAIL;
     bool owns_reentry = false;
     bool apply_attempted = false;
@@ -2329,6 +2920,11 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* swapchain, UINT sync_int
             owns_reentry = true;
             g_present_reentry = true;
             our_swapchain = IsOurSwapChain(swapchain);
+            if (our_swapchain &&
+                g_present_only_mode.load(std::memory_order_acquire) &&
+                g_hook_install_allowed.load(std::memory_order_acquire)) {
+                MaybeRebuildAfterPresentOnlyResize(swapchain);
+            }
             if (g_enabled.load(std::memory_order_acquire) &&
                 g_hook_install_allowed.load(std::memory_order_acquire) &&
                 HasCompleteHookPair() && ValidateOwnedHookBytes() && our_swapchain &&
@@ -2356,6 +2952,26 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* swapchain, UINT sync_int
                 // TEST calls do not represent a frame and must not invalidate a
                 // previously proven generation. Other skipped real presents,
                 // including DO_NOT_WAIT, fail open for the next frame.
+                {
+                    static std::atomic<unsigned long long> s_last_skip_log{0};
+                    unsigned long long skip_last =
+                        s_last_skip_log.load(std::memory_order_relaxed);
+                    const unsigned long long skip_now = GetTickCount64();
+                    if (skip_now - skip_last >= 5000 &&
+                        s_last_skip_log.compare_exchange_strong(
+                            skip_last, skip_now, std::memory_order_acq_rel,
+                            std::memory_order_relaxed)) {
+                        log::WarnF("smaa_pass_skipped enabled=%u install_allowed=%u "
+                                   "hook_pair=%u owned_bytes=%u",
+                                   g_enabled.load(std::memory_order_acquire) ? 1u : 0u,
+                                   g_hook_install_allowed.load(
+                                       std::memory_order_acquire)
+                                       ? 1u
+                                       : 0u,
+                                   HasCompleteHookPair() ? 1u : 0u,
+                                   ValidateOwnedHookBytes() ? 1u : 0u);
+                    }
+                }
                 MarkReplacementUnavailable();
             }
         }
@@ -2378,6 +2994,18 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* swapchain, UINT sync_int
                     swapchain, applied_device, applied_generation)) {
                 IncrementDiagnostic(g_apply_count);
             } else {
+                static std::atomic<unsigned long long> s_last_fail_log{0};
+                unsigned long long fail_last =
+                    s_last_fail_log.load(std::memory_order_relaxed);
+                const unsigned long long fail_now = GetTickCount64();
+                if (fail_now - fail_last >= 5000 &&
+                    s_last_fail_log.compare_exchange_strong(
+                        fail_last, fail_now, std::memory_order_acq_rel,
+                        std::memory_order_relaxed)) {
+                    log::WarnF("smaa_pass_failed pass_completed=%u present_result=0x%08X",
+                               pass_completed ? 1u : 0u,
+                               static_cast<unsigned>(result));
+                }
                 MarkReplacementUnavailable();
                 IncrementDiagnostic(g_fail_count);
             }
@@ -2461,6 +3089,16 @@ bool Initialize(std::uintptr_t module_base,
     g_resize_redirect_chain.Clear();
     g_present_hook_bytes.Clear();
     g_resize_buffers_hook_bytes.Clear();
+    g_present_hook_window.Clear();
+    g_resize_hook_window.Clear();
+    g_present_sibling_mode.store(false, std::memory_order_release);
+    g_resize_sibling_mode.store(false, std::memory_order_release);
+    g_base_vtable_slot.store(nullptr, std::memory_order_release);
+    g_base_vtable_expected.store(nullptr, std::memory_order_release);
+    g_hook_repair_state = HookRepairState{};
+    g_present_only_mode.store(false, std::memory_order_release);
+    g_present_only_logged.store(false, std::memory_order_release);
+    g_present_only_desc_valid.store(false, std::memory_order_release);
     MarkHookDiscoveryNeeded();
     ClearRejectedTargetPair();
     {
@@ -2515,11 +3153,236 @@ bool Shutdown() {
     return true;
 }
 
-void MaybeInstallHooks() {
+bool ReadHookWindow(const void* target,
+                    std::array<std::uint8_t, kHookWindowBytes>& window) noexcept {
+    if (target == nullptr) {
+        return false;
+    }
+    __try {
+        std::memcpy(window.data(),
+                    static_cast<const std::uint8_t*>(target) - kHookWindowLead,
+                    window.size());
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        window.fill(0);
+        return false;
+    }
+}
+
+// Same-thread discipline as MinHook's own install: the repair runs on the
+// render thread from the game's per-frame detours, the thread that issues
+// the game's presents, so no concurrent execution of the patched entry is
+// expected while the bytes are written.
+bool RestoreHookWindow(void* target,
+                       const std::array<std::uint8_t, kHookWindowBytes>& owned) noexcept {
+    auto* const base = static_cast<std::uint8_t*>(target) - kHookWindowLead;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(base, kHookWindowBytes, PAGE_EXECUTE_READWRITE,
+                        &old_protect)) {
+        return false;
+    }
+    std::memcpy(base, owned.data(), owned.size());
+    FlushInstructionCache(GetCurrentProcess(), base, kHookWindowBytes);
+    DWORD ignored = 0;
+    VirtualProtect(base, kHookWindowBytes, old_protect, &ignored);
+    return true;
+}
+
+// Re-asserts the base-vtable redirect written when sibling mode resolved the
+// real dxgi Present. Runs per frame next to the byte repairs: if the proxy
+// restores its wrapper into the slot, this writes the hooked address back,
+// bounded by the same patch-war valve (a proxy that keeps re-arming wins the
+// slot and SMAA fails open rather than fighting forever).
+// noinline so the minimal __try survives -O3 (clang elides SEH on inline
+// single-load bodies).
+__declspec(noinline) void** ReadSwapChainBaseVtableSlot(
+    IDXGISwapChain* swapchain) noexcept {
+    __try {
+        return (*reinterpret_cast<void***>(swapchain)) + kPresentVtableIndex;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+__declspec(noinline) void MaybeRepairBaseVtableSlot() noexcept {
+    if (g_hook_repair_state.gave_up) {
+        return;
+    }
+    void** const slot = g_base_vtable_slot.load(std::memory_order_acquire);
+    void* const expected = g_base_vtable_expected.load(std::memory_order_acquire);
+    if (slot == nullptr || expected == nullptr) {
+        return;
+    }
+    void* live = nullptr;
+    __try {
+        live = *slot;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (live == expected) {
+        return;
+    }
+    DWORD old_protect = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
+        return;
+    }
+    *slot = expected;
+    FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+    DWORD ignored = 0;
+    VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
+    const unsigned long long now = GetTickCount64();
+    if (g_hook_repair_state.window_start == 0 ||
+        now - g_hook_repair_state.window_start >= kHookRepairWindowMs) {
+        g_hook_repair_state.window_start = now;
+        g_hook_repair_state.repairs = 0;
+    }
+    ++g_hook_repair_state.repairs;
+    if (!g_hook_repair_state.logged) {
+        g_hook_repair_state.logged = true;
+        log::WarnF("smaa_base_vtable_slot_restored slot=0x%p expected=0x%p "
+                   "repairs=%u reason=foreign_vtable_rearmed",
+                   static_cast<void*>(slot), expected, g_hook_repair_state.repairs);
+    }
+    if (g_hook_repair_state.repairs > kHookRepairMaxPerWindow) {
+        g_hook_repair_state.gave_up = true;
+        log::Error("smaa_hook_patch_war reason=foreign_vtable_rearming "
+                   "outcome=fail_open");
+        MarkReplacementUnavailable();
+    }
+}
+
+void MaybeRepairOwnedHookEntries() noexcept {
+    MaybeRepairBaseVtableSlot();
+    if (g_hook_repair_state.gave_up ||
+        !g_owned_hook_bytes_valid.load(std::memory_order_acquire)) {
+        return;
+    }
+    void* const targets[2] = {
+        g_present_hook_target.load(std::memory_order_acquire),
+        g_resize_buffers_hook_target.load(std::memory_order_acquire)};
+    const HookWindowSnapshot* const owned[2] = {&g_present_hook_window,
+                                                &g_resize_hook_window};
+    for (int index = 0; index < 2; ++index) {
+        if (targets[index] == nullptr || !owned[index]->captured.load(
+                                             std::memory_order_acquire)) {
+            continue;
+        }
+        std::array<std::uint8_t, kHookWindowBytes> live{};
+        if (!ReadHookWindow(targets[index], live) ||
+            owned[index]->Matches(live)) {
+            continue;
+        }
+        HookTransitionGuard transition;
+        if (!transition.active()) {
+            return;
+        }
+        if (!RestoreHookWindow(targets[index], owned[index]->Load())) {
+            return;
+        }
+        const unsigned long long now = GetTickCount64();
+        if (g_hook_repair_state.window_start == 0 ||
+            now - g_hook_repair_state.window_start >= kHookRepairWindowMs) {
+            g_hook_repair_state.window_start = now;
+            g_hook_repair_state.repairs = 0;
+        }
+        ++g_hook_repair_state.repairs;
+        if (!g_hook_repair_state.logged) {
+            g_hook_repair_state.logged = true;
+            log::WarnF("smaa_hook_entry_restored name=%s repairs=%u "
+                       "reason=foreign_patch_overwritten",
+                       index == 0 ? "present" : "resize",
+                       g_hook_repair_state.repairs);
+        }
+        if (g_hook_repair_state.repairs > kHookRepairMaxPerWindow) {
+            g_hook_repair_state.gave_up = true;
+            log::Error("smaa_hook_patch_war reason=foreign_hooker_rearming "
+                       "outcome=fail_open");
+            MarkReplacementUnavailable();
+            return;
+        }
+    }
+}
+
+// Detects the silent-bypass failure shape: our entry bytes are intact but the
+// detour stops firing (a foreign wrapper holding a pre-patch copy of the
+// original). MaybeInstallHooks is called from the game's per-frame render
+// detours, so its own invocation rate is the frame clock; a present counter
+// that stops advancing while frames advance means our detour is bypassed.
+// A counter that never leaves zero gets a long grace period first: the hook
+// installs at device creation, seconds before the game's first present, and
+// a zero-count startup window is normal.
+void MaybeCheckPresentDetourAlive() noexcept {
+    static std::atomic<unsigned long long> s_last_check_tick{0};
+    static std::atomic<unsigned long long> s_last_present_count{0};
+    static std::atomic<bool> s_reported{false};
+    if (s_reported.load(std::memory_order_acquire) ||
+        g_present_hook_target.load(std::memory_order_acquire) == nullptr) {
+        return;
+    }
+    const unsigned long long now = GetTickCount64();
+    unsigned long long last_tick = s_last_check_tick.load(std::memory_order_acquire);
+    if (last_tick == 0) {
+        s_last_check_tick.store(now, std::memory_order_release);
+        s_last_present_count.store(g_present_count.load(std::memory_order_relaxed),
+                                   std::memory_order_release);
+        return;
+    }
+    if (now < last_tick + 5000) {
+        return;
+    }
+    while (!s_last_check_tick.compare_exchange_weak(
+        last_tick, now, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+    const unsigned long long current_count =
+        g_present_count.load(std::memory_order_relaxed);
+    const unsigned long long last_count =
+        s_last_present_count.exchange(current_count, std::memory_order_acq_rel);
+    const bool stale_after_activity =
+        last_count != 0 && last_count == current_count;
+    const bool never_fired = last_count == 0 && current_count == 0 &&
+                             now - s_present_install_tick.load(
+                                       std::memory_order_acquire) >
+                                 60000;
+    if (stale_after_activity || never_fired) {
+        s_reported.store(true, std::memory_order_release);
+        log::ErrorF("smaa_present_detour_not_firing reason=%s outcome=fail_open",
+                    stale_after_activity ? "foreign_bypass_suspected"
+                                         : "never_fired_60s");
+        MarkReplacementUnavailable();
+    }
+}
+
+// Optional observability for the sibling scan; populated on every outcome so
+// a resolve failure can be diagnosed from the log alone. probe_word is the
+// qword the copy holds at a known dxgi CSwapChain vtable slot (diagnostic for
+// the current Windows 10/11 dxgi layout; informational only).
+struct SiblingScanReport {
+    void* anchor = nullptr;
+    unsigned int image_size = 0;
+    unsigned int hits = 0;
+    unsigned int candidates = 0;
+    std::uintptr_t base = 0;
+    std::uint64_t pref_base = 0;
+    std::uint64_t probe_word = 0;
+};
+
+bool FindSiblingVtableTarget(void* anchor_target,
+                             unsigned int anchor_index,
+                             unsigned int wanted_index,
+                             void** target_out,
+                             const char** reason_out = nullptr,
+                             SiblingScanReport* report_out = nullptr) noexcept;
+
+void MaybeInstallHooksInternal(IDXGISwapChain* known_swapchain) {
     if (!g_hook_install_allowed.load(std::memory_order_acquire)) {
         MarkReplacementUnavailable();
         return;
     }
+
+    // Foreign-hook repair and the bypass watchdog run before every gating so
+    // they execute every frame regardless of install retry backoff.
+    MaybeRepairOwnedHookEntries();
+    MaybeCheckPresentDetourAlive();
 
     // This function is reached from render-path detours.  Once both DXGI
     // hooks have been validated/owned, avoid taking a COM reference and
@@ -2553,7 +3416,12 @@ void MaybeInstallHooks() {
     // transaction. A raw slot read alone lets a resize/device teardown free
     // the vtable between the SEH-protected read and MH_CreateHook.
     ComPtr<IDXGISwapChain> swapchain_owner;
-    swapchain_owner.Attach(RetainSlotValue<IDXGISwapChain>(g_swapchain_slot));
+    if (known_swapchain != nullptr) {
+        known_swapchain->AddRef();
+        swapchain_owner.Attach(known_swapchain);
+    } else {
+        swapchain_owner.Attach(RetainSlotValue<IDXGISwapChain>(g_swapchain_slot));
+    }
     IDXGISwapChain* const swapchain = swapchain_owner.Get();
     if (swapchain == nullptr) {
         MarkReplacementUnavailable();
@@ -2613,9 +3481,16 @@ void MaybeInstallHooks() {
     }
 
     // Re-read under the hook-state lock; the engine may have replaced the slot
-    // between the lock-free fast path and this serialized transition.
+    // between the lock-free fast path and this serialized transition. An
+    // explicitly provided swap chain (device-creation seam) outranks the slot.
     ComPtr<IDXGISwapChain> locked_swapchain_owner;
-    locked_swapchain_owner.Attach(RetainSlotValue<IDXGISwapChain>(g_swapchain_slot));
+    if (known_swapchain != nullptr) {
+        known_swapchain->AddRef();
+        locked_swapchain_owner.Attach(known_swapchain);
+    } else {
+        locked_swapchain_owner.Attach(
+            RetainSlotValue<IDXGISwapChain>(g_swapchain_slot));
+    }
     IDXGISwapChain* const locked_swapchain = locked_swapchain_owner.Get();
     if (locked_swapchain == nullptr) {
         MarkReplacementUnavailable();
@@ -2634,6 +3509,72 @@ void MaybeInstallHooks() {
     resize_resolution = ResolveCompatibleHookTarget(resize_vtable_target);
     present_target = present_resolution.hook_target;
     resize_buffers_target = resize_resolution.hook_target;
+    // Sibling-vtable redirect (SCSKiller 1.4+): a proxy that patches the base
+    // CSwapChain vtable slot leaves the game presenting through sibling
+    // interface vtables whose slots still hold the real dxgi function. The
+    // shared ResizeBuffers entry anchors the sibling vtable scan. Restricted
+    // to slot values owned by a d3d11.dll module (the proxy's name) so the
+    // Steam-overlay chain path is untouched.
+    if (!IsAddressInNamedModule(present_target, L"dxgi.dll") &&
+        IsAddressInNamedModule(present_target, L"d3d11.dll") &&
+        IsAddressInNamedModule(resize_buffers_target, L"dxgi.dll")) {
+        void* sibling = nullptr;
+        const char* sibling_reason = nullptr;
+        SiblingScanReport sibling_report;
+        if (FindSiblingVtableTarget(resize_buffers_target,
+                                    kResizeBuffersVtableIndex,
+                                    kPresentVtableIndex, &sibling,
+                                    &sibling_reason, &sibling_report) &&
+            IsAddressInNamedModule(sibling, L"dxgi.dll")) {
+            static std::atomic<bool> s_sibling_logged{false};
+            if (!s_sibling_logged.exchange(true, std::memory_order_acq_rel)) {
+                log::InfoF("smaa_present_target_sibling slot=0x%p resolved=0x%p",
+                           present_target, sibling);
+            }
+            present_target = sibling;
+            g_present_sibling_mode.store(true, std::memory_order_release);
+        } else {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_acq_rel)) {
+                log::WarnF("smaa_present_sibling_resolve_failed slot=0x%p "
+                           "found=0x%p reason=%s anchor=0x%p image_size=%u "
+                           "hits=%u cands=%u base=0x%llx pref=0x%llx "
+                           "probe=0x%llx",
+                           present_target, sibling,
+                           sibling_reason != nullptr ? sibling_reason : "owner",
+                           sibling_report.anchor, sibling_report.image_size,
+                           sibling_report.hits, sibling_report.candidates,
+                           static_cast<unsigned long long>(sibling_report.base),
+                           static_cast<unsigned long long>(sibling_report.pref_base),
+                           static_cast<unsigned long long>(sibling_report.probe_word));
+            }
+        }
+    } else if (IsAddressInNamedModule(present_target, L"dxgi.dll") &&
+               !IsAddressInNamedModule(resize_buffers_target, L"dxgi.dll") &&
+               IsAddressInNamedModule(resize_buffers_target, L"d3d11.dll")) {
+        void* sibling = nullptr;
+        if (FindSiblingVtableTarget(present_target, kPresentVtableIndex,
+                                    kResizeBuffersVtableIndex, &sibling) &&
+            IsAddressInNamedModule(sibling, L"dxgi.dll")) {
+            log::InfoF("smaa_resize_target_sibling slot=0x%p resolved=0x%p",
+                       resize_buffers_target, sibling);
+            resize_buffers_target = sibling;
+            g_resize_sibling_mode.store(true, std::memory_order_release);
+        }
+    } else if (!IsAddressInNamedModule(present_target, L"dxgi.dll")) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_acq_rel)) {
+            log::WarnF("smaa_present_slot_foreign_no_redirect present=0x%p "
+                       "in_d3d11=%u resize_in_dxgi=%u",
+                       present_target,
+                       IsAddressInNamedModule(present_target, L"d3d11.dll") ? 1u
+                                                                            : 0u,
+                       IsAddressInNamedModule(resize_buffers_target,
+                                              L"dxgi.dll")
+                           ? 1u
+                           : 0u);
+        }
+    }
     ForgetRejectedPairIfChanged(locked_swapchain, present_target, resize_buffers_target);
     if (IsRejectedTargetPair(locked_swapchain, present_target, resize_buffers_target) &&
         !HasPartialHookOwnership()) {
@@ -2745,6 +3686,7 @@ void MaybeInstallHooks() {
         }
         g_hooks_retained_process_lifetime.store(true, std::memory_order_release);
         g_present_hook_target.store(present_target, std::memory_order_release);
+        s_present_install_tick.store(GetTickCount64(), std::memory_order_release);
         if (!CaptureNewHookBytesLocked(present_target,
                                        reinterpret_cast<const void*>(&DetourPresent),
                                        g_present_hook_bytes,
@@ -2760,12 +3702,47 @@ void MaybeInstallHooks() {
         g_present_vtable_target.store(present_resolution.vtable_target,
                                       std::memory_order_release);
         PublishRedirectChain(g_present_redirect_chain, present_resolution);
+        {
+            std::array<std::uint8_t, kHookWindowBytes> window{};
+            std::array<std::uint8_t, kOwnedHookPatchBytes> entry{};
+            if (ReadHookWindow(present_target, window)) {
+                std::memcpy(entry.data(), window.data() + kHookWindowLead,
+                            entry.size());
+                if (g_present_hook_bytes.Matches(entry)) {
+                    // Only trust a window whose entry section is exactly the
+                    // authenticated owned bytes; a foreign patch landing
+                    // between hook creation and this read must not become
+                    // the repair template.
+                    g_present_hook_window.Store(window);
+                }
+            }
+        }
         if (present_resolution.steam_overlay) {
             log::InfoF("smaa_hook_chain name=present provider=steam_overlay entry=0x%p "
                        "relay=0x%p target=0x%p",
                        present_resolution.vtable_target,
                        present_resolution.relay,
                        present_resolution.hook_target);
+        }
+        if (g_present_sibling_mode.load(std::memory_order_acquire)) {
+            // The proxy's wrapper calls the original implementation without
+            // executing the patched entry bytes, so presents never reach the
+            // detour through the hook alone. Route the game's own dispatch
+            // (base vtable slot 8) to the hooked entry; the per-frame repair
+            // re-asserts the slot if the proxy re-arms.
+            if (void** slot = ReadSwapChainBaseVtableSlot(locked_swapchain);
+                slot != nullptr) {
+                g_base_vtable_slot.store(slot, std::memory_order_release);
+                g_base_vtable_expected.store(present_target,
+                                             std::memory_order_release);
+                MaybeRepairBaseVtableSlot();
+                static std::atomic<bool> s_vtable_redirect_logged{false};
+                if (!s_vtable_redirect_logged.exchange(true,
+                                                       std::memory_order_acq_rel)) {
+                    log::InfoF("smaa_base_vtable_redirect slot=0x%p hooked=0x%p",
+                               static_cast<void*>(slot), present_target);
+                }
+            }
         }
         RefreshHookOwnershipState();
     }
@@ -2780,9 +3757,42 @@ void MaybeInstallHooks() {
             g_rejected_retry_after_tick.load(std::memory_order_relaxed) == 0;
         if (!VerifyHookTarget(
                 resize_buffers_target, "resize", resize_target_guard, report_rejection)) {
-            UpdateRejectedTargetPair(locked_swapchain, present_target, resize_buffers_target);
+            // Fail closed on the resize detour but keep the Present hook
+            // useful: buffer resizes are detected from the swap-chain
+            // descriptor instead (MaybeRebuildAfterPresentOnlyResize). All
+            // state flips happen only on the transition into present-only
+            // mode - this branch re-runs on every retry pass, and re-marking
+            // replacement unavailable here would split stock-AA suppression
+            // from SMAA application for one frame per retry.
+            bool expected_mode = false;
+            if (g_present_only_mode.compare_exchange_strong(
+                    expected_mode, true, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                UpdateRejectedTargetPair(locked_swapchain, present_target,
+                                         resize_buffers_target);
+                g_present_only_desc_valid.store(false, std::memory_order_release);
+                if (!g_present_only_logged.exchange(true, std::memory_order_acq_rel)) {
+                    log::Warn("smaa_resize_hook_unavailable fallback=present_only "
+                              "reason=foreign_resize_owner");
+                }
+                PublishOwnedHookBytesValidityLocked();
+                RefreshHookOwnershipState();
+            } else {
+                // Stable present-only mode: keep the rejection log suppressed
+                // without re-marking replacement unavailable (that would
+                // split stock-AA suppression from SMAA application for one
+                // frame per probe).
+                g_rejected_retry_after_tick.store(
+                    GetTickCount64() + kRejectedTargetRetryMilliseconds,
+                    std::memory_order_release);
+            }
+            // Stable present-only mode probes at the rejected-target cadence,
+            // not once per second: the verify maps the owner PE on disk every
+            // time, and the answer cannot change between probes of the same
+            // loaded image.
             g_hook_retry_after_tick.store(
-                GetTickCount64() + 1000, std::memory_order_relaxed);
+                GetTickCount64() + kRejectedTargetRetryMilliseconds,
+                std::memory_order_relaxed);
             return;
         }
 
@@ -2801,6 +3811,10 @@ void MaybeInstallHooks() {
 
         g_hooks_retained_process_lifetime.store(true, std::memory_order_release);
         g_resize_buffers_hook_target.store(resize_buffers_target, std::memory_order_release);
+        if (g_present_only_mode.exchange(false, std::memory_order_acq_rel)) {
+            g_present_only_desc_valid.store(false, std::memory_order_release);
+            log::Info("smaa_resize_hook_attached fallback_cleared=present_only");
+        }
         if (!CaptureNewHookBytesLocked(resize_buffers_target,
                                        reinterpret_cast<const void*>(&DetourResizeBuffers),
                                        g_resize_buffers_hook_bytes,
@@ -2816,6 +3830,17 @@ void MaybeInstallHooks() {
         g_resize_vtable_target.store(resize_resolution.vtable_target,
                                      std::memory_order_release);
         PublishRedirectChain(g_resize_redirect_chain, resize_resolution);
+        {
+            std::array<std::uint8_t, kHookWindowBytes> window{};
+            std::array<std::uint8_t, kOwnedHookPatchBytes> entry{};
+            if (ReadHookWindow(resize_buffers_target, window)) {
+                std::memcpy(entry.data(), window.data() + kHookWindowLead,
+                            entry.size());
+                if (g_resize_buffers_hook_bytes.Matches(entry)) {
+                    g_resize_hook_window.Store(window);
+                }
+            }
+        }
         if (resize_resolution.steam_overlay) {
             log::InfoF("smaa_hook_chain name=resize provider=steam_overlay entry=0x%p "
                        "relay=0x%p target=0x%p",
@@ -2844,6 +3869,157 @@ void MaybeInstallHooks() {
                locked_swapchain);
 }
 
+// Sibling-vtable resolution. SCSKiller 1.4+ hooks Present by patching the
+// base CSwapChain vtable slot in dxgi's read-only data to its own wrapper;
+// the game presents through sibling interface vtables (IDXGISwapChain1-4)
+// whose Present slot still points at the real dxgi implementation. Hooking
+// the patched slot's value therefore never fires (boot evidence:
+// smaa_present_detour_not_firing with a live-verified chain). All
+// swap-chain-family vtables share the same ResizeBuffers entry, so that slot
+// is the anchor: every vtable in the owner image pointing at the same
+// ResizeBuffers function is a sibling, and the most common Present value
+// among dxgi-owned siblings is the real function.
+bool FindSiblingVtableTarget(void* anchor_target,
+                             unsigned int anchor_index,
+                             unsigned int wanted_index,
+                             void** target_out,
+                             const char** reason_out,
+                             SiblingScanReport* report_out) noexcept {
+    *target_out = nullptr;
+    SiblingScanReport report;
+    report.anchor = anchor_target;
+    const auto fail = [reason_out, &report, report_out](const char* reason) {
+        if (report_out != nullptr) {
+            *report_out = report;
+        }
+        if (reason_out != nullptr) {
+            *reason_out = reason;
+        }
+        return false;
+    };
+    HMODULE module = nullptr;
+    if (anchor_target == nullptr || anchor_index == wanted_index ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(anchor_target),
+                            &module) ||
+        module == nullptr) {
+        return fail("module_lookup");
+    }
+    const auto* const base = reinterpret_cast<const std::uint8_t*>(module);
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return fail("dos");
+    }
+    const auto* const nt =
+        reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return fail("nt");
+    }
+    const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
+    report.image_size = static_cast<unsigned int>(image_size);
+    if (image_size < 4096 || image_size > 0x10000000) {
+        return fail("image_size");
+    }
+    // In-process read of the module's own mapped image; page faults are not
+    // expected for mapped sections, but stay guarded anyway.
+    std::vector<std::uint8_t> image;
+    try {
+        image.assign(base, base + image_size);
+    } catch (...) {
+        return fail("image_read");
+    }
+    std::uint64_t anchor_word = 0;
+    std::memcpy(&anchor_word, &anchor_target, sizeof(anchor_word));
+    const std::int64_t slot_delta =
+        static_cast<std::int64_t>(wanted_index) - static_cast<std::int64_t>(anchor_index);
+    std::unordered_map<std::uint64_t, unsigned int> candidates;
+    // The in-memory copy of the image can be an unrelocated file view: vtable
+    // entries then still hold preferred-base values instead of live addresses
+    // (observed live 2026-10-31: the mapped dxgi image read back with the
+    // on-disk 0x180000000-base pointers, while ReadProcessMemory saw the
+    // relocated ones). Scan for the live value first; if the copy holds none,
+    // rescan with the preferred-base value and translate candidates back to
+    // live addresses.
+    const std::uint64_t live_base = reinterpret_cast<std::uint64_t>(base);
+    const std::uint64_t pref_base = nt->OptionalHeader.ImageBase;
+    report.base = live_base;
+    report.pref_base = pref_base;
+    constexpr std::size_t kProbeRva = 0xD4308;
+    if (image.size() >= kProbeRva + 8) {
+        std::memcpy(&report.probe_word, image.data() + kProbeRva, 8);
+    }
+    auto scan = [&](std::uint64_t needle_word, std::uint64_t addend) {
+        // The pattern must be uint8_t: the image elements are uint8_t, and a
+        // char needle sign-extends bytes >= 0x80 on the comparison (0xFC ==
+        // -4 vs 252), which made every 0x00007FFC... address unmatchable.
+        std::array<std::uint8_t, sizeof(needle_word)> pattern{};
+        std::memcpy(pattern.data(), &needle_word, pattern.size());
+        const std::uint8_t* const pattern_first = pattern.data();
+        const std::uint8_t* const pattern_last = pattern.data() + pattern.size();
+        std::size_t offset = 0;
+        for (;;) {
+            const std::size_t hit = static_cast<std::size_t>(std::search(
+                image.begin() + static_cast<std::ptrdiff_t>(offset), image.end(),
+                pattern_first, pattern_last) -
+                image.begin());
+            if (hit + pattern.size() > image.size()) {
+                break;
+            }
+            if (hit % sizeof(std::uint64_t) == 0) {
+                ++report.hits;
+                const std::int64_t wanted_offset =
+                    static_cast<std::int64_t>(hit) + slot_delta * 8;
+                if (wanted_offset >= 0 &&
+                    static_cast<std::size_t>(wanted_offset) + 8 <= image.size()) {
+                    std::uint64_t candidate = 0;
+                    std::memcpy(&candidate, image.data() + wanted_offset, 8);
+                    candidate += addend;
+                    const auto* const p = reinterpret_cast<const std::uint8_t*>(candidate);
+                    if (candidate != anchor_word && p >= base && p < base + image_size) {
+                        ++candidates[candidate];
+                    }
+                }
+            }
+            offset = hit + 1;
+        }
+    };
+    scan(anchor_word, 0);
+    if (candidates.empty() && pref_base != 0 && pref_base != live_base) {
+        const std::uint64_t anchor_rva = anchor_word - live_base;
+        scan(pref_base + anchor_rva, live_base - pref_base);
+    }
+    report.candidates = static_cast<unsigned int>(candidates.size());
+    if (candidates.empty()) {
+        return fail("no_candidates");
+    }
+    std::uint64_t best = 0;
+    unsigned int best_count = 0;
+    for (const auto& [value, count] : candidates) {
+        if (count > best_count) {
+            best = value;
+            best_count = count;
+        }
+    }
+    *target_out = reinterpret_cast<void*>(best);
+    if (report_out != nullptr) {
+        *report_out = report;
+    }
+    return true;
+}
+
+void MaybeInstallHooks() {
+    MaybeInstallHooksInternal(nullptr);
+}
+
+void MaybeInstallHooksForSwapChain(IDXGISwapChain* known_swapchain) {
+    if (known_swapchain == nullptr) {
+        MaybeInstallHooksInternal(nullptr);
+        return;
+    }
+    MaybeInstallHooksInternal(known_swapchain);
+}
+
 bool GetEnabled() {
     return g_enabled.load();
 }
@@ -2869,6 +4045,24 @@ bool CanReplaceStockAa() {
                                  hook_pair_intact,
                                  resources_ready,
                                  current_generation);
+}
+
+void SetFrameLimiter(bool enabled, float fps) {
+    const float clamped = frame_limiter::ClampCustomFrameLimiterFps(fps);
+    const bool active = frame_limiter::FrameLimiterActive(enabled, clamped);
+    // Publish fps first, then the switch, so an enabling reader never sees a
+    // stale interval.
+    g_frame_limiter_fps.store(active ? clamped : 0.0f,
+                              std::memory_order_release);
+    g_frame_limiter_enabled.store(active, std::memory_order_release);
+    if (active) {
+        log::InfoF("frame_limiter engaged fps=%.1f (RTSS-style pacing on every present)",
+                   static_cast<double>(clamped));
+    }
+}
+
+unsigned long long FrameLimiterFramesPaced() {
+    return g_frame_limiter_paced.load(std::memory_order_relaxed);
 }
 
 void SetEnabled(bool enabled) {
@@ -2931,12 +4125,29 @@ void SetPreset(int preset) {
     }
 }
 
+void SetEdgeThreshold(float threshold) {
+    g_edge_threshold.store(threshold, std::memory_order_release);
+}
+
+float GetEdgeThreshold() {
+    return g_edge_threshold.load(std::memory_order_acquire);
+}
+
+void SetIconStabilizer(bool enabled) {
+    g_icon_stabilizer.store(enabled, std::memory_order_release);
+}
+
+bool GetIconStabilizer() {
+    return g_icon_stabilizer.load(std::memory_order_acquire);
+}
+
 Stats GetStats() {
     return Stats{
         g_present_count.load(),
         g_apply_count.load(),
         g_fail_count.load(),
         g_resize_count.load(),
+        g_frame_limiter_paced.load(),
         g_width.load(),
         g_height.load(),
         g_any_hook_retained.load(),

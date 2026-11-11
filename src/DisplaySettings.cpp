@@ -142,6 +142,48 @@ std::optional<int> ReadIntTag(std::string_view xml, std::string_view tag) {
     return parsed;
 }
 
+// AdapterUID and MonitorUID are CRC-32 outputs (ComputeGameDisplayUid) and
+// routinely exceed INT_MAX; parsing them as signed int fails with
+// result_out_of_range for about half of all systems, which silently disabled
+// the max-refresh preference for those machines.
+std::optional<std::uint32_t> ReadUintTag(std::string_view xml, std::string_view tag) {
+    const std::string open = "<" + std::string(tag) + ">";
+    const std::string close = "</" + std::string(tag) + ">";
+
+    const std::size_t start = xml.find(open);
+    if (start == std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    const std::size_t value_start = start + open.size();
+    const std::size_t value_end = xml.find(close, value_start);
+    if (value_end == std::string_view::npos || value_end <= value_start) {
+        return std::nullopt;
+    }
+
+    std::string_view value = xml.substr(value_start, value_end - value_start);
+    const auto is_space = [](char character) {
+        return character == ' ' || character == '\t' || character == '\n' ||
+               character == '\r';
+    };
+    while (!value.empty() && is_space(value.front())) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && is_space(value.back())) {
+        value.remove_suffix(1);
+    }
+    if (value.empty()) {
+        return std::nullopt;
+    }
+
+    std::uint32_t parsed = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (error != std::errc{} || end != value.data() + value.size()) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
 bool SetIntTag(std::string& xml, std::string_view tag, int value) {
     const std::string open = "<" + std::string(tag) + ">";
     const std::string close = "</" + std::string(tag) + ">";
@@ -465,7 +507,6 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
     const auto smoothing_before = ReadIntTag(xml, "TimeStepSmoothingFrames");
     const auto low_res_before = ReadIntTag(xml, "EnableLowResBuffer");
     const auto shadow_filter_before = ReadIntTag(xml, "ShadowFilter");
-    const auto fps_limiter_before = ReadIntTag(xml, "FPSLimiter");
     const auto texture_detail_before = ReadIntTag(xml, "TextureDetailLevel");
     const auto world_density_before = ReadIntTag(xml, "WorldDensity");
     const auto motion_blur_before = ReadIntTag(xml, "MotionBlur");
@@ -490,8 +531,6 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
         !update_setting(config.override_shadow_filter >= 0,
                         "ShadowFilter",
                         original_shadow_filter) ||
-        !update_setting(
-            config.override_fps_limiter >= 0, "FPSLimiter", config.override_fps_limiter) ||
         !update_setting(config.override_texture_detail_level >= 0,
                         "TextureDetailLevel",
                         config.override_texture_detail_level) ||
@@ -508,15 +547,12 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
     if (config.prefer_max_refresh_rate) {
         const auto width = ReadIntTag(xml, "ResolutionWidth");
         const auto height = ReadIntTag(xml, "ResolutionHeight");
-        const auto adapter_uid = ReadIntTag(xml, "AdapterUID");
-        const auto monitor_uid = ReadIntTag(xml, "MonitorUID");
+        const auto adapter_uid = ReadUintTag(xml, "AdapterUID");
+        const auto monitor_uid = ReadUintTag(xml, "MonitorUID");
         if (width.has_value() && height.has_value() && adapter_uid.has_value() &&
             monitor_uid.has_value()) {
             const auto max_refresh_rate = FindHighestRefreshRateForSelectedOutput(
-                *width,
-                *height,
-                static_cast<std::uint32_t>(*adapter_uid),
-                static_cast<std::uint32_t>(*monitor_uid));
+                *width, *height, *adapter_uid, *monitor_uid);
             if (max_refresh_rate.has_value()) {
                 if (max_refresh_rate->numerator <=
                         static_cast<std::uint32_t>((std::numeric_limits<int>::max)()) &&
@@ -550,7 +586,6 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
     const auto smoothing_after = ReadIntTag(xml, "TimeStepSmoothingFrames");
     const auto low_res_after = ReadIntTag(xml, "EnableLowResBuffer");
     const auto shadow_filter_after = ReadIntTag(xml, "ShadowFilter");
-    const auto fps_limiter_after = ReadIntTag(xml, "FPSLimiter");
     const auto texture_detail_after = ReadIntTag(xml, "TextureDetailLevel");
     const auto world_density_after = ReadIntTag(xml, "WorldDensity");
     const auto motion_blur_after = ReadIntTag(xml, "MotionBlur");
@@ -569,10 +604,6 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
         shadow_filter_before.has_value() ? std::to_string(*shadow_filter_before) : "<missing>";
     const std::string shadow_filter_after_text =
         shadow_filter_after.has_value() ? std::to_string(*shadow_filter_after) : "<missing>";
-    const std::string fps_limiter_before_text =
-        fps_limiter_before.has_value() ? std::to_string(*fps_limiter_before) : "<missing>";
-    const std::string fps_limiter_after_text =
-        fps_limiter_after.has_value() ? std::to_string(*fps_limiter_after) : "<missing>";
     const std::string texture_detail_before_text =
         texture_detail_before.has_value() ? std::to_string(*texture_detail_before) : "<missing>";
     const std::string texture_detail_after_text =
@@ -601,7 +632,6 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
     log::InfoF(
         "display_settings path=%s changed=%d smoothing_before=%s smoothing_after=%s "
         "low_res_before=%s low_res_after=%s shadow_filter_before=%s shadow_filter_after=%s "
-        "fps_limiter_before=%s fps_limiter_after=%s "
         "texture_detail_before=%s texture_detail_after=%s world_density_before=%s "
         "world_density_after=%s motion_blur_before=%s motion_blur_after=%s "
         "refresh_num_before=%s refresh_num_after=%s "
@@ -614,8 +644,6 @@ void ApplyDisplaySettingsPatches(const std::filesystem::path& path, const Config
         low_res_after_text.c_str(),
         shadow_filter_before_text.c_str(),
         shadow_filter_after_text.c_str(),
-        fps_limiter_before_text.c_str(),
-        fps_limiter_after_text.c_str(),
         texture_detail_before_text.c_str(),
         texture_detail_after_text.c_str(),
         world_density_before_text.c_str(),

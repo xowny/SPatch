@@ -29,6 +29,15 @@ std::vector<std::string> g_queue;
 HANDLE g_writer_thread = nullptr;
 bool g_shutdown_requested = false;
 bool g_writer_failed = false;
+// Set when a stop could not join the writer inside its timeout. The handle and
+// the stream are then deliberately leaked: closing either under a thread that
+// may still be inside a disk write is a use-after-free, and the process is
+// going away anyway. This flag makes the abandon permanent so no later stop
+// tries to touch them again.
+bool g_writer_abandoned = false;
+// Bytes already on disk when this session opened the log in append mode, so the
+// in-session cap in WriterThreadProc is a cap on the FILE, not on the session.
+std::uintmax_t g_initial_log_bytes = 0;
 std::atomic<bool> g_enabled = false;
 std::atomic<std::uint64_t> g_dropped_lines = 0;
 
@@ -46,6 +55,11 @@ void MarkWriterFailed() noexcept {
 // g_lifecycle_mutex must be held by the caller. Keeping the wait outside
 // g_mutex lets a writer that is draining or reporting a failure finish.
 void StopWriterUnderLifecycleLock() noexcept {
+    if (g_writer_abandoned) {
+        // A previous stop already gave up on this writer. Its handle and the
+        // stream are intentionally not touched again.
+        return;
+    }
     g_enabled.store(false, std::memory_order_release);
 
     HANDLE writer = nullptr;
@@ -64,7 +78,22 @@ void StopWriterUnderLifecycleLock() noexcept {
     g_cv.notify_all();
 
     if (writer != nullptr) {
-        WaitForSingleObject(writer, INFINITE);
+        // Bounded join, not INFINITE. This function is reachable from
+        // Shutdown(), and Shutdown() is reachable from module teardown; an
+        // unbounded wait there deadlocks outright if the writer is blocked in a
+        // disk write while we hold the loader lock. A hang at exit is
+        // indistinguishable from a crash to a player, so give the writer a
+        // couple of seconds and then walk away from it.
+        constexpr DWORD kWriterJoinTimeoutMs = 2000;
+        if (WaitForSingleObject(writer, kWriterJoinTimeoutMs) != WAIT_OBJECT_0) {
+            std::lock_guard lock(g_mutex);
+            g_writer_failed = true;
+            g_writer_abandoned = true;
+            g_queue.clear();
+            // g_stream stays open on purpose: the writer may still be writing
+            // through it. The OS reclaims both at process exit.
+            return;
+        }
         CloseHandle(writer);
     }
 
@@ -149,6 +178,13 @@ unsigned __stdcall WriterThreadProc(void*) noexcept {
         std::vector<std::string> local;
         local.reserve(64);
 
+        // The 8 MiB cap used to be enforced only in Initialize(), against a
+        // pre-existing file. A session that left any verbose diagnostic on
+        // therefore grew the log without limit for as long as it ran. Count the
+        // bytes actually written here and enforce the same cap in-session.
+        std::uintmax_t written_bytes = g_initial_log_bytes;
+        bool capped = false;
+
         for (;;) {
             {
                 std::unique_lock lock(g_mutex);
@@ -159,6 +195,14 @@ unsigned __stdcall WriterThreadProc(void*) noexcept {
                 }
             }
 
+            if (capped) {
+                // Keep draining so the bounded producer queue never backs up,
+                // but stop touching the disk.
+                local.clear();
+                continue;
+            }
+
+            std::size_t batch_bytes = 0;
             const std::uint64_t dropped =
                 g_dropped_lines.exchange(0, std::memory_order_acq_rel);
             if (dropped != 0) {
@@ -167,10 +211,13 @@ unsigned __stdcall WriterThreadProc(void*) noexcept {
                               sizeof(message),
                               "logger queue overflow dropped=%llu",
                               static_cast<unsigned long long>(dropped));
-                g_stream << ComposeLine("WARN", message);
+                const std::string line = ComposeLine("WARN", message);
+                g_stream << line;
+                batch_bytes += line.size();
             }
             for (const std::string& line : local) {
                 g_stream << line;
+                batch_bytes += line.size();
             }
             g_stream.flush();
             if (!g_stream.good()) {
@@ -178,6 +225,20 @@ unsigned __stdcall WriterThreadProc(void*) noexcept {
                 return ERROR_WRITE_FAULT;
             }
             local.clear();
+
+            written_bytes += batch_bytes;
+            if (written_bytes >= kMaxLogBytes) {
+                // Truncating in place would destroy the startup diagnostics that
+                // are usually the whole point of the log, so keep the first
+                // 8 MiB and leave one line explaining the silence that follows.
+                const std::string closing = ComposeLine(
+                    "WARN",
+                    "log size cap reached (8 MiB); further lines are suppressed "
+                    "for the rest of this session");
+                g_stream << closing;
+                g_stream.flush();
+                capped = true;
+            }
         }
     } catch (...) {
         // Logging must never become a process-termination path.  In
@@ -186,6 +247,20 @@ unsigned __stdcall WriterThreadProc(void*) noexcept {
         // it can observe a signalled writer handle and close the stream.
         MarkWriterFailed();
         return ERROR_UNHANDLED_EXCEPTION;
+    }
+}
+
+// House policy: WARN and ERROR must stay observable when file logging is
+// disabled, so they fall back to the debugger channel. Main.cpp carries two
+// ad-hoc OutputDebugString calls for exactly this reason; routing the
+// fallback through here retires the need for more of them.
+void WriteDebugFallback(const char* level, std::string_view message) noexcept {
+    try {
+        std::string line = ComposeLine(level, message);
+        line.push_back('\n');
+        OutputDebugStringA(line.c_str());
+    } catch (...) {
+        // Best-effort, same contract as WriteLine.
     }
 }
 
@@ -242,6 +317,14 @@ bool Initialize(const std::filesystem::path& path, bool enabled) {
     const std::filesystem::path normalized_path = NormalizeLogPath(path);
 
     std::scoped_lock lifecycle_lock(g_lifecycle_mutex);
+    if (g_writer_abandoned) {
+        // A previous stop could not join the writer, so the stream still
+        // belongs to a thread we no longer control. Re-opening it here would
+        // race that thread through the same ofstream. Logging stays off for the
+        // rest of the process instead.
+        g_enabled.store(false, std::memory_order_release);
+        return false;
+    }
     {
         std::scoped_lock lock(g_mutex);
         const bool writer_running =
@@ -278,6 +361,7 @@ bool Initialize(const std::filesystem::path& path, bool enabled) {
 
     g_shutdown_requested = false;
     g_writer_failed = false;
+    g_initial_log_bytes = truncate_log ? 0 : log_size;
     g_dropped_lines.store(0, std::memory_order_relaxed);
     g_queue.clear();
     const uintptr_t writer = _beginthreadex(nullptr, 0, &WriterThreadProc, nullptr, 0, nullptr);
@@ -302,10 +386,18 @@ void Info(std::string_view message) {
 }
 
 void Warn(std::string_view message) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        WriteDebugFallback("WARN", message);
+        return;
+    }
     WriteLine("WARN", message);
 }
 
 void Error(std::string_view message) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        WriteDebugFallback("ERROR", message);
+        return;
+    }
     WriteLine("ERROR", message);
 }
 
@@ -319,6 +411,14 @@ void InfoF(const char* format, ...) {
 void WarnF(const char* format, ...) {
     va_list args;
     va_start(args, format);
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        try {
+            WriteDebugFallback("WARN", FormatMessage(format, args));
+        } catch (...) {
+        }
+        va_end(args);
+        return;
+    }
     WriteFormatted("WARN", format, args);
     va_end(args);
 }
@@ -326,6 +426,14 @@ void WarnF(const char* format, ...) {
 void ErrorF(const char* format, ...) {
     va_list args;
     va_start(args, format);
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        try {
+            WriteDebugFallback("ERROR", FormatMessage(format, args));
+        } catch (...) {
+        }
+        va_end(args);
+        return;
+    }
     WriteFormatted("ERROR", format, args);
     va_end(args);
 }

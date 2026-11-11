@@ -299,7 +299,7 @@ inline bool IsObservedLegacyCadenceAnomaly(float value, float base_delta) {
     constexpr float kSixtyHzDelta = 1.0f / 60.0f;
     const bool standard_legacy_step = IsCutsceneDeltaNear(value, kSixtyHzDelta, 0.08f) ||
                                       IsObservedThirtyHzAnomaly(value, base_delta);
-    // Captured NIS traces also contain short absolute steps around 21–23 ms
+    // Captured NIS traces also contain short absolute steps around 21-23 ms
     // (and their ~43 ms doubled form), even when the live cadence is 90/120+
     // Hz.  Keep this narrow band state-gated by the caller rather than
     // treating every 1.25x frame hitch as a correction candidate.
@@ -313,6 +313,25 @@ inline bool IsObservedLegacyCadenceAnomaly(float value, float base_delta) {
 inline bool IsTinyCutsceneTransitionDelta(float value, float expected_cutscene_dt) {
     return std::isfinite(value) && value > 0.0f && expected_cutscene_dt > 0.0f &&
            value < (expected_cutscene_dt * 0.20f);
+}
+
+// A single sub-tick sample between full-rate steps is a transition glitch and
+// is normalized to one full tick.  A run of consecutive sub-half-tick samples
+// is an actively dilated cadence (scripted slow motion such as the melee
+// finisher), which must keep its own speed: normalizing every sample rushed
+// those effects through at full tick rate.  Without sane history the sample
+// keeps the legacy behaviour (treated as isolated) so pinned transition
+// decisions are unchanged.
+inline bool IsIsolatedCutsceneTinyDelta(float value,
+                                        float expected_cutscene_dt,
+                                        float previous_delta) {
+    if (!IsTinyCutsceneTransitionDelta(value, expected_cutscene_dt)) {
+        return false;
+    }
+    if (!std::isfinite(previous_delta) || previous_delta <= 0.0f) {
+        return true;
+    }
+    return previous_delta >= (expected_cutscene_dt * 0.5f);
 }
 
 // Kept as a source-compatibility alias for older diagnostics/tests. New code
@@ -338,17 +357,23 @@ inline CutsceneFrameflowDecision ResolveCutsceneFrameflowDelta(bool from_cutscen
                                                                 bool fix_enabled,
                                                                 int target_fps,
                                                                 float delta_seconds,
-                                                                float cutscene_input_dt) {
+                                                                float cutscene_input_dt,
+                                                                float previous_frame_delta = 0.0f) {
     CutsceneFrameflowDecision decision{};
     decision.forwarded_dt = delta_seconds;
 
     const float live_expected_dt = SelectCutsceneCorrectionDelta(cutscene_input_dt, target_fps);
-    // A positive setting is authoritative for synthesising a missing/tiny
-    // cutscene tick.  Non-zero live samples are still preserved unless they
-    // match a narrowly recognised anomaly in the NIS scene-time path.
-    const float correction_dt = target_fps > kCutsceneFpsAuto
-                                    ? CutsceneExpectedDelta(target_fps)
-                                    : live_expected_dt;
+    // A sane live sample is the real elapsed cadence and must win.  Rewriting
+    // real frames to a mismatched configured delta changes playback speed:
+    // high targets slowed cutscenes, low targets inflated fast frames into
+    // full ticks.  The configured target only supplies the tick when no live
+    // sample is usable, and still removes measurement jitter when the live
+    // sample already sits on that cadence.
+    const float correction_dt =
+        IsSaneCutsceneDelta(cutscene_input_dt)
+            ? live_expected_dt
+            : (target_fps > kCutsceneFpsAuto ? CutsceneExpectedDelta(target_fps)
+                                             : live_expected_dt);
     const float zero_threshold =
         std::min(0.0005f, correction_dt > 0.0f ? correction_dt * 0.05f : 0.0005f);
     const bool zero_dt = delta_seconds >= 0.0f && delta_seconds < zero_threshold;
@@ -356,13 +381,22 @@ inline CutsceneFrameflowDecision ResolveCutsceneFrameflowDelta(bool from_cutscen
     // real non-zero frame sample is left untouched by the outer hook.
     const bool valid_cutscene_input = IsSaneCutsceneDelta(cutscene_input_dt) ||
                                       IsSaneCutsceneDelta(correction_dt);
-    const bool tiny_transition_dt =
-        valid_cutscene_input && IsTinyCutsceneTransitionDelta(delta_seconds, correction_dt);
+    const bool tiny_transition_dt = valid_cutscene_input &&
+                                    IsIsolatedCutsceneTinyDelta(
+                                        delta_seconds, correction_dt, previous_frame_delta);
     // The outer FrameFlow contract is deliberately narrow: only zero/tiny
     // samples are repaired here.  Integer-multiple/30-Hz anomalies are
     // handled by ResolveCutsceneSceneTime, where state-4 NIS evidence exists.
+    // A zero delta means one of two things, and only one of them is a defect.
+    // If the game's simulation clock is running, a zero frame is a duplicated
+    // frame and repairing it is the whole point. If the clock is stopped, the
+    // zero is the game saying "frozen", and replacing it with a tick injects
+    // simulation time into a paused world: the cutscene director advances while
+    // every system that reads the stopped clock stands still, which is how props
+    // tear off their bones. Both pause flags must suppress the repair.
+    const bool clock_stopped = pause_state.ui_paused || pause_state.simtime_paused;
     const bool should_apply_fix =
-        from_cutscene_scope && !pause_state.ui_paused && fix_enabled && valid_cutscene_input &&
+        from_cutscene_scope && !clock_stopped && fix_enabled && valid_cutscene_input &&
         (zero_dt || tiny_transition_dt);
 
     if (should_apply_fix) {
@@ -434,7 +468,8 @@ inline CutsceneSceneTimeDecision ResolveCutsceneSceneTime(bool active_nis_scope,
                                                            float scene_time,
                                                            float current_frame_dt,
                                                            int target_fps,
-                                                           bool legacy_fallback_pending = false) {
+                                                           bool legacy_fallback_pending = false,
+                                                           float previous_scene_delta = 0.0f) {
     CutsceneSceneTimeDecision decision{};
     decision.applied_scene_time = scene_time;
 
@@ -446,17 +481,27 @@ inline CutsceneSceneTimeDecision ResolveCutsceneSceneTime(bool active_nis_scope,
     }
 
     const float scene_delta = scene_time - previous_raw_scene_time;
-    const float correction_dt = target_fps > kCutsceneFpsAuto
-                                    ? CutsceneExpectedDelta(target_fps)
-                                    : current_frame_dt;
+    // Anchor every repair to the live frame cadence.  A configured target is
+    // a cadence prior (jitter removal, missing-tick synthesis when no live
+    // sample exists), never a playback speed: repairing a scene step to a
+    // mismatched configured delta slowed cutscenes proportionally to
+    // target/render instead of just removing the duplicated frame.
+    const float correction_dt =
+        IsSaneCutsceneDelta(current_frame_dt)
+            ? SelectCutsceneCorrectionDelta(current_frame_dt, target_fps)
+            : (target_fps > kCutsceneFpsAuto ? CutsceneExpectedDelta(target_fps)
+                                             : current_frame_dt);
     if (!IsSaneCutsceneDelta(correction_dt)) {
         return decision;
     }
 
     const float zero_threshold = std::min(0.0005f, correction_dt * 0.05f);
+    // Only an isolated sub-tick sample is a transition glitch; a sustained
+    // run of dilated steps is deliberate slow motion and keeps its own speed.
     const bool zero_or_tiny = scene_delta >= 0.0f &&
                               (scene_delta < zero_threshold ||
-                               IsTinyCutsceneTransitionDelta(scene_delta, correction_dt));
+                               IsIsolatedCutsceneTinyDelta(
+                                   scene_delta, correction_dt, previous_scene_delta));
 
     const bool configured_target = target_fps > kCutsceneFpsAuto;
     const bool configured_legacy_fallback =

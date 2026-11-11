@@ -32,6 +32,11 @@ Config BuildSafeCompatibilityConfig(Config config) {
     config.disable_camera_smoothing = false;
     config.gta_iv_car_camera = false;
     config.gta_iv_bike_camera = false;
+    config.disable_controller_camera_autocenter = false;
+    config.disable_onfoot_camera_autocenter = false;
+    config.gtav_speed_shake = false;
+    // Settings-only compatibility mode cannot install the clock detour.
+    config.gta_vi_time_clock = false;
     config.controller_left_stick_deadzone = input::kStockDeadzone;
     config.controller_right_stick_deadzone = input::kStockDeadzone;
     config.fix_cutscene_zero_dt = false;
@@ -42,6 +47,17 @@ Config BuildSafeCompatibilityConfig(Config config) {
     config.restore_original_fog = false;
     config.restore_character_wetness = false;
     config.restore_character_sweat = false;
+    // Settings-only compatibility mode cannot install the speech chain.
+    config.restore_push_voice_lines = false;
+    config.restore_combat_lines = false;
+    config.restore_combat_lines_all_voices = false;
+    config.restore_police_voice_lines = false;
+    config.restore_encourage_voice_lines = false;
+    config.driving_swear_lines = false;
+    config.cop_pursuit_swear_lines = false;
+    config.diag_push_voice_line_events = false;
+    config.diag_combat_line_events = false;
+    config.diag_npc_voice_line_events = false;
     config.restore_original_eye_reflections = false;
     config.fix_pedestrian_density_at_high_fps = false;
     config.fix_high_fps_average_windows = false;
@@ -60,6 +76,8 @@ Config BuildSafeCompatibilityConfig(Config config) {
     config.fix_contact_list_overflow = false;
     config.fix_corrupt_save_handling = false;
     config.fix_thread_creation_failure = false;
+    config.fix_qfile_ready_sleep_yield = false;
+    config.fix_combat_list_selection = false;
     config.aa_variant_mode = 0;
     config.aa_aux_mode = 0;
     return config;
@@ -69,9 +87,14 @@ Config BuildLatestSteamCompatibilityConfig(Config config) {
     // Only hooks with independently mapped latest-Steam RVAs may survive this
     // profile. Falling through to a legacy RVA is worse than losing optional
     // diagnostics because it can detour an unrelated function.
+    //
+    // Wave 2 (2026-10-30): scaleform, SMAA/stock-AA, the camera behaviors,
+    // chase-aim, sweat, HUD/radar, heat meter, DOF, slow-mo, and the
+    // online-probe/activity-timer fixes are remapped (site-evidence-wave2.md)
+    // and their config keys apply as written here. Still fail-closed below:
+    // the diag hooks, NIS actor-state work, post-material-submit, and the
+    // rumble override.
     config.hook_wait_helper = false;
-    config.hook_scaleform_time = false;
-    config.hook_scaleform_init = false;
     config.hook_nis_runtime = false;
     config.hook_character_regression_probe = false;
     config.hook_nis_actor_state = false;
@@ -81,25 +104,7 @@ Config BuildLatestSteamCompatibilityConfig(Config config) {
     config.hook_aa_fx_probe = false;
     config.aa_variant_debug_keys = false;
     config.aa_aux_debug_keys = false;
-    // Stock-AA suppression has not been mapped for this executable. Running
-    // SMAA on top of the stock post-process AA double-filters the image, so
-    // keep the replacement disabled until the complete path is verified.
-    config.hook_smaa_present = false;
-    config.smaa_enable = false;
-    config.smaa_disable_stock_aa = false;
     config.hook_post_material_submit = false;
-    // The selector/setter and mover RVAs are statically mapped in paired
-    // disassembly/decompiler views, but the active Drive-slot composition has
-    // only been observed on the legacy executable. Keep mutation disabled on
-    // latest Steam until its normal-gameplay path is captured too.
-    config.gta_iv_car_camera = false;
-    config.gta_iv_bike_camera = false;
-    // The current latest-Steam layout has no verified velocity or combat
-    // accessor. Keeping sweat enabled installs two per-character detours that
-    // can never accumulate exertion, so fail closed until either input is
-    // independently mapped. Wetness uses separate verified inputs and remains
-    // available.
-    config.restore_character_sweat = false;
     config.fix_nis_actor_restore_duplicates = false;
     config.override_rumble_enabled = -1;
     config.aa_variant_mode = 0;

@@ -70,6 +70,38 @@ bool RunCharacterHookPlanTests() {
         return false;
     }
 
+    constexpr character_hooks::HookPlan npc_voice_only = BuildHookPlan({
+        .restore_npc_voice_lines = true,
+    });
+    if (!Expect(npc_voice_only.install_health_damage_hook,
+                "NPC voice-only plan should install the health-damage hook") ||
+        !Expect(npc_voice_only.require_simobject_component,
+                "NPC voice-only plan should require component lookup") ||
+        !Expect(!npc_voice_only.install_effects_hooks,
+                "NPC voice-only plan should not install character-effects hooks") ||
+        !Expect(!npc_voice_only.use_sweat_only_health_fast_path,
+                "NPC voice-only plan should not select the sweat fast path")) {
+        return false;
+    }
+
+    constexpr character_hooks::HookPlan push_only = BuildHookPlan({
+        .restore_push_voice_lines = true,
+    });
+    constexpr character_hooks::HookPlan combat_only = BuildHookPlan({
+        .restore_combat_lines = true,
+    });
+    for (const auto& plan : {push_only, combat_only}) {
+        if (!Expect(plan.install_health_damage_hook,
+                    "each Wei voice feature alone must install its damage trigger") ||
+            !Expect(plan.require_simobject_component,
+                    "each Wei voice feature requires component lookup") ||
+            !Expect(!plan.install_effects_hooks && !plan.install_regression_hooks &&
+                        !plan.use_sweat_only_health_fast_path,
+                    "Wei voice features must not enable unrelated character effects")) {
+            return false;
+        }
+    }
+
     // This is the shipped default combination. Sweat still needs the health
     // signal, while wetness shares the character-effects hooks.
     constexpr character_hooks::HookPlan shipped_defaults = BuildHookPlan({
@@ -163,12 +195,85 @@ __declspec(noinline) int HookGuardProbe(int value) {
     return value * 3 + 7;
 }
 
+bool RunDxgiOwnerTests() {
+    using namespace hook_guard;
+
+    constexpr std::wstring_view kExe =
+        L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SleepingDogsDefinitiveEdition\\sdhdship.exe";
+    constexpr std::wstring_view kSys = L"C:\\Windows\\System32";
+
+    // Compile-time core contract: system dxgi in, game-directory dxgi out.
+    static_assert(IsFirstPartyDxgiOwner(L"C:\\Windows\\System32\\dxgi.dll", kExe, kSys),
+                  "system dxgi.dll must be accepted");
+    static_assert(!IsFirstPartyDxgiOwner(
+                      L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SleepingDogsDefinitiveEdition\\dxgi.dll",
+                      kExe,
+                      kSys),
+                  "game-directory dxgi.dll (foreign wrapper) must be rejected");
+    static_assert(IsFirstPartyDxgiOwner(
+                      L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SleepingDogsDefinitiveEdition\\sdhdship.exe",
+                      kExe,
+                      kSys),
+                  "game executable itself must be accepted");
+    static_assert(!IsFirstPartyDxgiOwner(std::wstring_view{}, kExe, kSys),
+                  "unknown owner must be rejected");
+
+    bool passed = true;
+    const auto check = [&passed](bool condition, const char* message) {
+        passed = Expect(condition, message) && passed;
+    };
+
+    check(IsFirstPartyDxgiOwner(L"C:\\WINDOWS\\SYSTEM32\\DXGI.DLL", kExe, kSys),
+          "system dxgi.dll must be accepted case-insensitively");
+    check(IsFirstPartyDxgiOwner(L"C:\\Windows\\System32\\dxgi.dll", kExe,
+                                L"C:\\Windows\\System32\\"),
+          "system directory with a trailing slash must be accepted");
+    check(IsFirstPartyDxgiOwner(L"C:/Windows/System32/dxgi.dll", kExe, L"C:/Windows/System32"),
+          "forward-slash separators must be accepted");
+    check(IsFirstPartyDxgiOwner(
+              L"C:\\PROGRAM FILES (X86)\\STEAM\\STEAMAPPS\\COMMON\\SLEEPINGDOGSDEFINITIVEEDITION\\SDHDSHIP.EXE",
+              kExe,
+              kSys),
+          "game executable must be accepted case-insensitively");
+    check(IsFirstPartyDxgiOwner(
+              L"C:\\Program Files (x86)\\Steam\\gameoverlayrenderer64.dll",
+              kExe,
+              kSys),
+          "steam overlay renderer keeps its dedicated redirect-chain support");
+    check(!IsFirstPartyDxgiOwner(
+              L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SleepingDogsDefinitiveEdition\\dinput8.dll",
+              kExe,
+              kSys),
+          "game-directory loader dll must be rejected");
+    check(!IsFirstPartyDxgiOwner(L"C:\\Windows\\System32\\d3d11.dll", kExe, kSys),
+          "system-directory non-dxgi module must be rejected");
+    check(!IsFirstPartyDxgiOwner(L"C:\\Windows\\dxgi.dll", kExe, kSys),
+          "dxgi.dll outside the system directory must be rejected");
+    check(!IsFirstPartyDxgiOwner(L"C:\\Windows\\SysWOW64\\dxgi.dll", kExe, kSys),
+          "dxgi.dll in a non-system directory must be rejected");
+    check(!IsFirstPartyDxgiOwner(L"dxgi.dll", kExe, kSys),
+          "bare filename with no directory must be rejected");
+    check(!IsFirstPartyDxgiOwner(L"C:\\Windows\\System32\\dxgi.dll", kExe,
+                                 std::wstring_view{}),
+          "system dxgi.dll with an unknown system directory must be rejected");
+    check(!IsFirstPartyDxgiOwner(kExe, std::wstring_view{}, kSys),
+          "game executable with an unknown exe reference must be rejected");
+    check(!IsFirstPartyDxgiOwner(L"C:\\Windows\\System32\\dxgi.dll", std::wstring_view{},
+                                 std::wstring_view{}),
+          "system dxgi.dll with no references at all must be rejected");
+    return passed;
+}
+
 }  // namespace
 
 bool RunHookTargetGuardTests() {
     using namespace hook_guard;
 
     if (!RunCharacterHookPlanTests()) {
+        return false;
+    }
+
+    if (!RunDxgiOwnerTests()) {
         return false;
     }
 

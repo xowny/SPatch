@@ -4,6 +4,7 @@
 #include "../src/ChunkStreamPolicy.h"
 #include "../src/BuildInfo.h"
 #include "../src/CharacterEyeFix.h"
+#include "../src/CharacterSurfaceTelemetryPolicy.h"
 #include "../src/CharacterSweatPolicy.h"
 #include "../src/CharacterWetnessPolicy.h"
 #include "../src/Config.h"
@@ -20,14 +21,28 @@
 #include "../src/Logger.h"
 #include "../src/NisActorProbe.h"
 #include "../src/PedestrianTiming.h"
+#include "../src/PushVoiceLinePolicy.h"
 #include "../src/QFileIoPolicy.h"
 #include "../src/QcmpPolicy.h"
 #include "../src/RuntimePatch.h"
 #include "../src/SmaaRuntime.h"
 #include "../src/SystemLibrary.h"
 #include "../src/TextureFilteringPolicy.h"
+#include "../src/VehicleBeamLightPolicy.h"
+#include "../src/VehicleLightShadowPolicy.h"
 #include "../src/VersionGuard.h"
 #include "HookTargetGuardTests.h"
+#include "NpcEffectsGuardTests.h"
+#include "FrameLimiterPolicyTests.h"
+#include "GTAVSpeedShakePolicyTests.h"
+#include "AgxPolicyTests.h"
+#include "CutsceneTimingTests.h"
+#include "PoolDiagnosticsTests.h"
+#include "PushVoiceLinePolicyTests.h"
+#include "VehicleBeamLightPolicyTests.h"
+#include "VehicleLightShadowPolicyTests.h"
+#include "StimulusOptInLayoutTests.h"
+#include "WeiVoiceLinePolicyTests.h"
 
 #include <array>
 #include <cmath>
@@ -38,6 +53,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <iterator>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,7 +62,7 @@
 
 namespace {
 
-static_assert(spatch::kConfigVersion == 44,
+static_assert(spatch::kConfigVersion == 81,
               "review the default-config migration contract before bumping it");
 
 BOOL WINAPI
@@ -72,6 +88,12 @@ BOOL WINAPI OversizedReadFile(HANDLE,
 bool ReturnLegacyHash(const std::filesystem::path&,
                       std::array<unsigned char, 32>& hash_out) {
     hash_out = spatch::build_info::kLegacySha256;
+    return true;
+}
+
+bool ReturnGogHash(const std::filesystem::path&,
+                   std::array<unsigned char, 32>& hash_out) {
+    hash_out = spatch::build_info::kGogSha256;
     return true;
 }
 
@@ -306,6 +328,151 @@ int main(int argc, char* argv[]) {
         return EXIT_SUCCESS;
     }
 
+    if (!spatch::tests::RunFrameLimiterPolicyTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunGTAVSpeedShakePolicyTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunPoolDiagnosticsTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunAgxPolicyTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunCutsceneTimingTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunPushVoiceLinePolicyTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunVehicleLightShadowPolicyTests()) {
+        return EXIT_FAILURE;
+    }
+    if (!spatch::tests::RunVehicleBeamLightPolicyTests()) {
+        return EXIT_FAILURE;
+    }
+
+    if (!spatch::tests::RunWeiVoiceLinePolicyTests()) {
+        return EXIT_FAILURE;
+    }
+
+    {
+        using namespace spatch::character_surface;
+
+        std::array<std::uint8_t, 0xC0> character_look{};
+        std::array<std::uint8_t, 0x2C> render_block{};
+        std::array<std::uint8_t, 0x40> prebridge_block{};
+        const auto put_float = [](auto& bytes, std::size_t offset, float value) {
+            std::memcpy(bytes.data() + offset, &value, sizeof(value));
+        };
+        put_float(character_look, 0xB8, 0.25f);
+        put_float(character_look, 0xBC, 0.75f);
+        put_float(render_block, 0x24, 0.375f);
+        put_float(render_block, 0x28, 0.625f);
+        put_float(prebridge_block, 0x38, 0.5f);
+        put_float(prebridge_block, 0x3C, 0.875f);
+
+        const auto character_before = character_look;
+        const auto render_before = render_block;
+        const auto prebridge_before = prebridge_block;
+        const Snapshot finite = CaptureSnapshot(
+            character_look.data(), character_look.size(),
+            render_block.data(), render_block.size(),
+            prebridge_block.data(), prebridge_block.size());
+        if (!Expect(finite.complete() && finite.all_finite() &&
+                        finite.prebridge_complete() &&
+                        finite.prebridge_all_finite() &&
+                        finite.component_wetness.value == 0.25f &&
+                        finite.component_sweat.value == 0.75f &&
+                        finite.staged_wetness.value == 0.375f &&
+                        finite.staged_sweat.value == 0.625f &&
+                        finite.prebridge_slot_38.value == 0.5f &&
+                        finite.prebridge_slot_3c.value == 0.875f,
+                    "character-surface snapshot should read every exact boundary scalar")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(character_look == character_before && render_block == render_before &&
+                        prebridge_block == prebridge_before,
+                    "character-surface snapshot should leave all supplied bytes identical")) {
+            return EXIT_FAILURE;
+        }
+
+        const Snapshot short_character = CaptureSnapshot(
+            character_look.data(), character_look.size() - 1,
+            render_block.data(), render_block.size(),
+            prebridge_block.data(), prebridge_block.size());
+        const Snapshot short_render = CaptureSnapshot(
+            character_look.data(), character_look.size(),
+            render_block.data(), render_block.size() - 1,
+            prebridge_block.data(), prebridge_block.size());
+        const Snapshot short_prebridge = CaptureSnapshot(
+            character_look.data(), character_look.size(),
+            render_block.data(), render_block.size(),
+            prebridge_block.data(), prebridge_block.size() - 1);
+        if (!Expect(short_character.component_wetness.present &&
+                        !short_character.component_sweat.present &&
+                        short_render.staged_wetness.present &&
+                        !short_render.staged_sweat.present &&
+                        short_prebridge.complete() &&
+                        short_prebridge.prebridge_slot_38.present &&
+                        !short_prebridge.prebridge_slot_3c.present &&
+                        !short_prebridge.prebridge_complete(),
+                    "character-surface snapshot should fail closed on each short boundary")) {
+            return EXIT_FAILURE;
+        }
+
+        const float quiet_nan = std::numeric_limits<float>::quiet_NaN();
+        const float infinity = std::numeric_limits<float>::infinity();
+        put_float(character_look, 0xB8, quiet_nan);
+        put_float(prebridge_block, 0x3C, infinity);
+        const auto nonfinite_character_before = character_look;
+        const auto nonfinite_prebridge_before = prebridge_block;
+        const Snapshot nonfinite = CaptureSnapshot(
+            character_look.data(), character_look.size(),
+            render_block.data(), render_block.size(),
+            prebridge_block.data(), prebridge_block.size());
+        if (!Expect(nonfinite.complete() && !nonfinite.all_finite() &&
+                        !nonfinite.component_wetness.finite &&
+                        !nonfinite.prebridge_all_finite() &&
+                        !nonfinite.prebridge_slot_3c.finite &&
+                        character_look == nonfinite_character_before &&
+                        prebridge_block == nonfinite_prebridge_before,
+                    "character-surface snapshot should report non-finite values without mutation")) {
+            return EXIT_FAILURE;
+        }
+
+        put_float(character_look, 0xB8, 0.25f);
+        const Snapshot raw_nonfinite = CaptureSnapshot(
+            character_look.data(), character_look.size(),
+            render_block.data(), render_block.size(),
+            prebridge_block.data(), prebridge_block.size());
+        if (!Expect(raw_nonfinite.complete() && raw_nonfinite.all_finite() &&
+                        raw_nonfinite.prebridge_complete() &&
+                        !raw_nonfinite.prebridge_all_finite(),
+                    "noncausal pre-bridge slots must not poison causal surface validity")) {
+            return EXIT_FAILURE;
+        }
+
+        const Snapshot null_snapshot =
+            CaptureSnapshot(nullptr, 0, nullptr, 0, nullptr, 0);
+        if (!Expect(!null_snapshot.complete() &&
+                        !null_snapshot.component_wetness.present &&
+                        !null_snapshot.prebridge_slot_3c.present,
+                    "character-surface snapshot should reject null and empty buffers")) {
+            return EXIT_FAILURE;
+        }
+
+        const std::uintptr_t component = 0x1234u;
+        if (!Expect(IsNewMatchingWaterContact(1, 0, component, component) &&
+                        !IsNewMatchingWaterContact(1, 1, component, component) &&
+                        !IsNewMatchingWaterContact(2, 1, 0, component) &&
+                        !IsNewMatchingWaterContact(2, 1, 0x5678u, component),
+                    "character-surface water contact should require one new matching generation")) {
+            return EXIT_FAILURE;
+        }
+    }
+
     {
         HMODULE dbghelp = spatch::LoadSystemLibrary(L"dbghelp.dll");
         std::array<wchar_t, MAX_PATH> system_directory{};
@@ -344,6 +511,14 @@ int main(int argc, char* argv[]) {
 
 
     if (!spatch::tests::RunHookTargetGuardTests()) {
+        return EXIT_FAILURE;
+    }
+
+    if (!spatch::tests::RunNpcEffectsGuardTests()) {
+        return EXIT_FAILURE;
+    }
+
+    if (!spatch::tests::RunStimulusOptInLayoutTests()) {
         return EXIT_FAILURE;
     }
 
@@ -1157,8 +1332,55 @@ int main(int argc, char* argv[]) {
         }
         if (!Expect(
                 !IsRunning(2.49f) && IsRunning(2.5f) &&
+                    !IsRunning(0.0f, 0.0f) && IsRunning(0.001f, 0.0f) &&
+                    !IsRunning(0.0f, -1.0f) &&
                     !IsRunning(std::numeric_limits<float>::quiet_NaN()),
                 "run detection should reject idle and invalid velocities")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(
+                CanSafelyDecayOwnedAmount(true, 0.5f, 0.5f) &&
+                    CanSafelyDecayOwnedAmount(true, 0.501f, 0.5f) &&
+                    !CanSafelyDecayOwnedAmount(false, 0.5f, 0.5f) &&
+                    !CanSafelyDecayOwnedAmount(true, 0.51f, 0.5f) &&
+                    !CanSafelyDecayOwnedAmount(
+                        true, std::numeric_limits<float>::quiet_NaN(), 0.5f),
+                "missing exertion inputs should decay only an unchanged "
+                "SPatch-owned amount")) {
+            return EXIT_FAILURE;
+        }
+
+        const ExertionDecision on_foot =
+            EvaluateExertion(true, 8.0f, 2.5f, true, false, true, false);
+        const ExertionDecision driving =
+            EvaluateExertion(true, 28.0f, 2.5f, true, true, true, false);
+        const ExertionDecision driving_combat =
+            EvaluateExertion(true, 28.0f, 2.5f, true, true, true, true);
+        const ExertionDecision vehicle_unknown =
+            EvaluateExertion(true, 28.0f, 2.5f, false, false, true, false);
+        if (!Expect(on_foot.velocity_candidate && on_foot.running_exertion &&
+                        on_foot.exerting && driving.velocity_candidate &&
+                        !driving.running_exertion && !driving.exerting &&
+                        !driving_combat.running_exertion &&
+                        driving_combat.combat_exertion &&
+                        driving_combat.exerting &&
+                        vehicle_unknown.velocity_candidate &&
+                        !vehicle_unknown.running_exertion &&
+                        !vehicle_unknown.exerting,
+                    "vehicle occupancy should gate only velocity-derived sweat "
+                    "while combat remains independent")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(
+                IsExertionDecisionKnown(true, true, on_foot) &&
+                    IsExertionDecisionKnown(true, false, on_foot) &&
+                    IsExertionDecisionKnown(false, true, driving_combat) &&
+                    IsExertionDecisionKnown(true, true, driving) &&
+                    !IsExertionDecisionKnown(true, false, driving) &&
+                    !IsExertionDecisionKnown(false, true, vehicle_unknown) &&
+                    !IsExertionDecisionKnown(false, false, vehicle_unknown),
+                "combined exertion should be known true from either positive "
+                "term and known false only when both negative terms are valid")) {
             return EXIT_FAILURE;
         }
 
@@ -1264,16 +1486,106 @@ int main(int argc, char* argv[]) {
                     "LoadConfig should create missing ini")) {
             return EXIT_FAILURE;
         }
+        std::ifstream generated_stream(path, std::ios::binary);
+        const std::string generated_text(
+            (std::istreambuf_iterator<char>(generated_stream)), {});
+        for (const char* key : {"CopPursuitLinesFreeRoamOnly",
+                                "SwearLinesFreeRoamOnly"}) {
+            const std::string line = std::string("\n") + key + "=1\n";
+            const auto first = generated_text.find(line);
+            if (!Expect(first != std::string::npos &&
+                            generated_text.find(line, first + 1) == std::string::npos,
+                        "generated gameplay toggles must occur once with a complete value")) {
+                return EXIT_FAILURE;
+            }
+        }
+        for (const char* key : {"ModernBrakeReverse", "DisableDrivebySlowMo",
+                                "DisableStuntSlowMo", "DisableStuntScreenFx"}) {
+            const std::string line = std::string("\n") + key + "=0\n";
+            const auto first = generated_text.find(line);
+            if (!Expect(first != std::string::npos &&
+                            generated_text.find(line, first + 1) == std::string::npos,
+                        "generated gameplay toggles must occur once with a complete value")) {
+                return EXIT_FAILURE;
+            }
+        }
+        for (const char* absent : {
+                 "\nNoWheelTurnBack=",
+                 "\nDisableStuntSoundFx=",
+                 "\nFixChaseAimCamera=",
+                 "\nRestoreWetness=",
+                 "\nWetnessFullTime=",
+                 "\nWetnessFadeTime=",
+                 "\nTextureDetail=",
+                 "\nMotionBlur=",
+                 "\nLowResolutionBuffer=",
+                 "\nWarnLowResolutionBuffer=",
+                 "\nMinimumFogSlicingInterval=",
+                 "\nWorldDensity=",
+                 "\nRumble=",
+                 "\nRestoreCombatLinesAllVoices=",
+                 "\nAgXDebugBloom=",
+                 "\nAllowUnverifiedBuild=",
+                 "\nOnFootYawProbeEvents=",
+                 "\nFovProbe=",
+                 "\nBlipProbe=",
+                 "\nDrivetrainProbe=",
+                 "\nStimulusProbe=",
+                 "\nPushVoiceLineEvents=",
+                 "\nPushVoiceLineVoiceId=",
+                 "\nPushVoiceLineReactionId=",
+                 "\nPushVoiceLineVoiceIdSweep=",
+                 "\nCombatLineEvents=",
+                 "\nNpcVoiceLineEvents=",
+                 "\nSlowMoProbe=",
+                 "\nScreenFilterProbe=",
+                 "\nActionRequestProbe=",
+                 "\n[Shadows]",
+                 "\nOriginalShadowFilter="}) {
+            if (!Expect(generated_text.find(absent) == std::string::npos,
+                        "keys at their default must be omitted from the template")) {
+                return EXIT_FAILURE;
+            }
+        }
+        if (!Expect(generated_text.find("\n0\n") == std::string::npos,
+                    "generated config must not contain an orphan boolean")) {
+            return EXIT_FAILURE;
+        }
+        // The custom frame limiter keys are the ones written at their defaults
+        // on purpose: they used to be omitted like every other default, which
+        // made the setting undiscoverable. The vanilla limiter override they
+        // replaced is gone from the template entirely.
+        if (!Expect(generated_text.find("\nCustomFrameLimiterFPS=0\n") !=
+                        std::string::npos,
+                    "the custom frame limiter fps must always be present in the "
+                    "template, even at its default")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(generated_text.find("\nCustomFrameLimiter=0\n") !=
+                        std::string::npos,
+                    "the custom frame limiter switch must always be present in "
+                    "the template, even at its default")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(generated_text.find("; Cap the frame rate") != std::string::npos,
+                    "the custom frame limiter must carry an explanatory comment")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(generated_text.find("\nFrameLimiter=") == std::string::npos,
+                    "the vanilla limiter override must not return to the template")) {
+            return EXIT_FAILURE;
+        }
         if (!Expect(config.fix_cutscene_zero_dt,
                     "default cutscene zero-dt fix should be enabled")) {
             return EXIT_FAILURE;
         }
-        if (!Expect(config.fix_cutscene_scene_time_step,
-                    "default cutscene scene-time fix should be enabled")) {
+        if (!Expect(!config.fix_cutscene_scene_time_step,
+                    "default cutscene timeline rewrite should be off: it deforms "
+                    "props by pulling the timeline away from the engine clock")) {
             return EXIT_FAILURE;
         }
-        if (!Expect(!config.prefer_max_refresh_rate,
-                    "default max-refresh preference should be disabled")) {
+        if (!Expect(config.prefer_max_refresh_rate,
+                    "default max-refresh preference should be enabled")) {
             return EXIT_FAILURE;
         }
         if (!Expect(!config.hook_nis_actor_state,
@@ -1284,8 +1596,15 @@ int main(int argc, char* argv[]) {
                     "default Twitch probe hook should be disabled")) {
             return EXIT_FAILURE;
         }
-        if (!Expect(!config.fix_nis_actor_restore_duplicates,
-                    "default NIS duplicate-restore fix should be disabled")) {
+        // The Stimulus::Init emitter probe detours an engine entry and costs a
+        // guarded read per arrival, so it must default OFF: an end-user install
+        // that never asked for it has to install nothing and read nothing.
+        if (!Expect(!config.stimulus_init_emitter_probe,
+                    "default stimulus emitter probe should be disabled")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(config.fix_nis_actor_restore_duplicates,
+                    "default NIS duplicate-restore fix should be enabled")) {
             return EXIT_FAILURE;
         }
         if (!Expect(config.cutscene_fps == 0,
@@ -1299,7 +1618,8 @@ int main(int argc, char* argv[]) {
         if (!Expect(config.summary_interval_ms == 0 &&
                         config.max_verbose_events == 0 &&
                         config.max_unique_callbacks == 0 &&
-                        !config.enable_logging,
+                        !config.enable_logging &&
+                        !config.diag_onfoot_yaw_probe_events,
                     "default diagnostics should be disabled")) {
             return EXIT_FAILURE;
         }
@@ -1356,15 +1676,25 @@ int main(int argc, char* argv[]) {
                         config.disable_camera_smoothing &&
                         !config.gta_iv_car_camera &&
                         !config.gta_iv_bike_camera &&
+                        !config.gtav_speed_shake &&
+                        config.gtav_speed_shake_strength_percent == 180 &&
+                        config.gtav_speed_shake_start_speed_kmh == 70 &&
+                        config.gtav_speed_shake_full_speed_kmh == 150 &&
                         config.controller_left_stick_deadzone == -1 &&
-                        config.controller_right_stick_deadzone == -1,
+                        config.controller_right_stick_deadzone == -1 &&
+                        config.restore_push_voice_lines &&
+                        config.restore_push_voice_lines_free_roam_only &&
+                        config.restore_combat_lines &&
+                        config.restore_police_voice_lines &&
+                        config.restore_encourage_voice_lines &&
+                        !config.diag_npc_voice_line_events,
                     "new executable fixes should use safe end-user defaults")) {
             return EXIT_FAILURE;
         }
         std::ifstream ini(path, std::ios::binary);
         const std::string ini_text((std::istreambuf_iterator<char>(ini)), {});
         constexpr std::array migrated_graphics_tokens{
-            "[Tonemapping]", "AgX=", "ShadowResolution", "[AmbientOcclusion]",
+            "ShadowResolution", "[AmbientOcclusion]",
             "[GlobalIllumination]", "[PhysicallyBasedRendering]",
             "[SubsurfaceScattering]", "[MaterialScattering]", "DumpShaders",
             "CensusShadowConsumers"};
@@ -1373,79 +1703,183 @@ int main(int argc, char* argv[]) {
             found_migrated_graphics_token |= ini_text.find(token) != std::string::npos;
         }
         constexpr std::string_view expected_tail =
-            "; Write a small diagnostic dump if the game crashes.\n"
+            "\n; Write a small file if the game crashes, so the crash can be\n"
+            "; looked at later. Leave this on.\n"
             "WriteCrashDumps=1";
         const bool exact_tail =
             ini_text.size() >= expected_tail.size() &&
             ini_text.compare(ini_text.size() - expected_tail.size(),
                              expected_tail.size(), expected_tail) == 0;
+        const std::size_t spatch_section = ini_text.find("[SPatch]");
+        const std::size_t version_comment = ini_text.find(
+            "; Leave this alone. It tells the mod which format the file uses.",
+            spatch_section);
+        const std::size_t version_key =
+            ini_text.find("ConfigVersion=81", version_comment);
+        const std::size_t enabled_key = ini_text.find("Enabled=1", version_key);
+        const std::size_t later_version_key =
+            ini_text.find("ConfigVersion=", version_key + 1);
         const std::size_t debug_section = ini_text.find("[Debug]");
         const std::size_t logging_key = ini_text.find("Logging=0", debug_section);
         const std::size_t crash_comment = ini_text.find(
-            "; Write a small diagnostic dump if the game crashes.", logging_key);
+            "; Write a small file if the game crashes, so the crash can be", logging_key);
         const std::size_t crash_key = ini_text.find("WriteCrashDumps=1", crash_comment);
         const std::size_t input_section = ini_text.find("[Input]");
         const std::size_t gta_iv_camera_comment = ini_text.find(
-            "; GTA IV-like camera for exact road-vehicle Drive/Flee paths, including trucks and buses.",
+            "; Vehicle camera in the style of GTA IV. The view sits further",
             input_section);
         const std::size_t gta_iv_camera_dynamics = ini_text.find(
-            "; Adds a right-seat offset, loose follow, manual yaw/pitch, delayed recentering, and handbrake swing.",
+            "; to the right, follows the car loosely, and swings out when",
             gta_iv_camera_comment);
-        const std::size_t gta_iv_camera_exclusions = ini_text.find(
-            "; Race, Hijack, Aim, Look, reverse, and special override paths stay stock.",
+        const std::size_t gta_iv_camera_handbrake = ini_text.find(
+            "; you use the handbrake. Works in cars, trucks and buses. Restart required.\n",
             gta_iv_camera_dynamics);
-        const std::size_t gta_iv_camera_restart = ini_text.find(
-            "; 1 enables and 0 disables. Changing this requires a restart.",
-            gta_iv_camera_exclusions);
         const std::size_t gta_iv_camera_key =
-            ini_text.find("GTAIVCarCamera=0", gta_iv_camera_restart);
+            ini_text.find("GTAIVCarCamera=0", gta_iv_camera_handbrake);
+        const std::size_t pursuit_camera_key =
+            ini_text.find("DisablePursuitCamera=0", gta_iv_camera_key);
         const std::size_t gta_iv_bike_camera_comment = ini_text.find(
-            "; Apply the same GTA IV-like behavior independently to motorcycle/scooter Drive cameras.",
-            gta_iv_camera_key);
-        const std::size_t gta_iv_bike_camera_aliases = ini_text.find(
-            "; The exact Drive branch must be active even when Race or HijackFront aliases its block.",
-            gta_iv_bike_camera_comment);
-        const std::size_t gta_iv_bike_camera_exclusions = ini_text.find(
-            "; Distinct Aim, Flee, look, passenger, and hijack camera blocks remain stock.",
-            gta_iv_bike_camera_aliases);
-        const std::size_t gta_iv_bike_camera_restart = ini_text.find(
-            "; 1 enables and 0 disables. Changing this requires a restart.",
-            gta_iv_bike_camera_exclusions);
+            "; The same GTA IV style camera, but for bikes. Restart required.\n",
+            pursuit_camera_key);
         const std::size_t gta_iv_bike_camera_key =
-            ini_text.find("GTAIVBikeCamera=0", gta_iv_bike_camera_restart);
+            ini_text.find("GTAIVBikeCamera=0", gta_iv_bike_camera_comment);
+        const std::size_t gtav_speed_shake_comment = ini_text.find(
+            "; Adds the fast camera shake from GTA V at high speed. This",
+            gta_iv_bike_camera_key);
+        const std::size_t gtav_speed_shake_independence = ini_text.find(
+            "; works on its own, separately from the GTA IV camera above.",
+            gtav_speed_shake_comment);
+        const std::size_t gtav_speed_shake_restart = ini_text.find(
+            "camera above.\n; Restart required.\n",
+            gtav_speed_shake_independence);
+        const std::size_t gtav_speed_shake_key =
+            ini_text.find("GTAVSpeedShake=0", gtav_speed_shake_restart);
+        const std::size_t gtav_speed_shake_strength_comment = ini_text.find(
+            "; How strong the shake is, as a percentage.",
+            gtav_speed_shake_key);
+        const std::size_t gtav_speed_shake_strength_semantics = ini_text.find(
+            "as a percentage. 0 turns it off.\n",
+            gtav_speed_shake_strength_comment);
+        const std::size_t gtav_speed_shake_strength_key = ini_text.find(
+            "GTAVSpeedShakeStrength=180", gtav_speed_shake_strength_semantics);
+        const std::size_t gtav_speed_shake_start_comment = ini_text.find(
+            "; Speed in km/h where the shake begins.",
+            gtav_speed_shake_strength_key);
+        const std::size_t gtav_speed_shake_start_semantics = ini_text.find(
+            "km/h where the shake begins. Type a number from\n",
+            gtav_speed_shake_start_comment);
+        const std::size_t gtav_speed_shake_start_key = ini_text.find(
+            "GTAVSpeedShakeStartSpeedKmh=70", gtav_speed_shake_start_semantics);
+        const std::size_t gtav_speed_shake_full_comment = ini_text.find(
+            "; Speed in km/h where the shake reaches full strength. This",
+            gtav_speed_shake_start_key);
+        const std::size_t gtav_speed_shake_full_semantics = ini_text.find(
+            "reaches full strength. This\n",
+            gtav_speed_shake_full_comment);
+        const std::size_t gtav_speed_shake_order_comment = ini_text.find(
+            "; must be higher than the speed above. Type a number from 1\n",
+            gtav_speed_shake_full_semantics);
+        const std::size_t gtav_speed_shake_full_key = ini_text.find(
+            "GTAVSpeedShakeFullSpeedKmh=150", gtav_speed_shake_order_comment);
         const std::size_t graphics_section =
-            ini_text.find("[Graphics]", gta_iv_bike_camera_key);
+            ini_text.find("[Graphics]", gtav_speed_shake_full_key);
+        const std::size_t tonemapping_section =
+            ini_text.find("[Tonemapping]", graphics_section);
+        const std::size_t agx_key =
+            ini_text.find("AgX=1", tonemapping_section);
+        const std::size_t agx_look_key =
+            ini_text.find("AgXLook=MediumHigh", agx_key);
+        const std::size_t agx_strength_key =
+            ini_text.find("AgXStrength=100", agx_look_key);
+        const std::size_t agx_exposure_key =
+            ini_text.find("AgXExposure=100", agx_strength_key);
         if (!Expect(
-                ini_text.find("ConfigVersion=44") != std::string::npos &&
-                    ini_text.find("OriginalShadowFilter=-1") !=
-                        std::string::npos &&
+                version_comment != std::string::npos &&
+                    version_key != std::string::npos &&
+                    later_version_key == std::string::npos &&
+                    spatch_section < version_comment &&
+                    version_comment < version_key && version_key < enabled_key &&
                     ini_text.find("[TextureFiltering]") != std::string::npos &&
                     ini_text.find("AnisotropicFiltering=16") !=
                         std::string::npos &&
                     ini_text.find("ForceAnisotropicFiltering=1") !=
                         std::string::npos &&
+                    tonemapping_section != std::string::npos &&
+                    graphics_section < tonemapping_section &&
+                    agx_key != std::string::npos &&
+                    tonemapping_section < agx_key &&
+                    agx_look_key != std::string::npos &&
+                    agx_key < agx_look_key &&
+                    agx_strength_key != std::string::npos &&
+                    agx_look_key < agx_strength_key &&
+                    agx_exposure_key != std::string::npos &&
+                    agx_strength_key < agx_exposure_key &&
                     input_section < gta_iv_camera_comment &&
                     gta_iv_camera_comment < gta_iv_camera_dynamics &&
-                    gta_iv_camera_dynamics < gta_iv_camera_exclusions &&
-                    gta_iv_camera_exclusions < gta_iv_camera_restart &&
-                    gta_iv_camera_restart < gta_iv_camera_key &&
-                    gta_iv_camera_key < gta_iv_bike_camera_comment &&
-                    gta_iv_bike_camera_comment <
-                        gta_iv_bike_camera_aliases &&
-                    gta_iv_bike_camera_aliases <
-                        gta_iv_bike_camera_exclusions &&
-                    gta_iv_bike_camera_exclusions <
-                        gta_iv_bike_camera_restart &&
-                    gta_iv_bike_camera_restart < gta_iv_bike_camera_key &&
-                    gta_iv_bike_camera_key < graphics_section &&
+                    gta_iv_camera_dynamics < gta_iv_camera_handbrake &&
+                    gta_iv_camera_handbrake < gta_iv_camera_key &&
+                    gta_iv_camera_key < pursuit_camera_key &&
+                    pursuit_camera_key < gta_iv_bike_camera_comment &&
+                    gta_iv_bike_camera_comment < gta_iv_bike_camera_key &&
+                    gta_iv_bike_camera_key < gtav_speed_shake_comment &&
+                    gtav_speed_shake_comment <
+                        gtav_speed_shake_independence &&
+                    gtav_speed_shake_independence <
+                        gtav_speed_shake_restart &&
+                    gtav_speed_shake_restart < gtav_speed_shake_key &&
+                    gtav_speed_shake_key < gtav_speed_shake_strength_comment &&
+                    gtav_speed_shake_strength_comment <
+                        gtav_speed_shake_strength_semantics &&
+                    gtav_speed_shake_strength_semantics <
+                        gtav_speed_shake_strength_key &&
+                    gtav_speed_shake_strength_key <
+                        gtav_speed_shake_start_comment &&
+                    gtav_speed_shake_start_comment <
+                        gtav_speed_shake_start_semantics &&
+                    gtav_speed_shake_start_semantics <
+                        gtav_speed_shake_start_key &&
+                    gtav_speed_shake_start_key <
+                        gtav_speed_shake_full_comment &&
+                    gtav_speed_shake_full_comment <
+                        gtav_speed_shake_full_semantics &&
+                    gtav_speed_shake_full_semantics <
+                        gtav_speed_shake_order_comment &&
+                    gtav_speed_shake_order_comment <
+                        gtav_speed_shake_full_key &&
+                    gtav_speed_shake_full_key < graphics_section &&
                     ini_text.find("GTAIVCarCamera=", gta_iv_camera_key + 1) ==
                         std::string::npos &&
                     ini_text.find("GTAIVBikeCamera=",
                                   gta_iv_bike_camera_key + 1) ==
                         std::string::npos &&
+                    ini_text.find("GTAVSpeedShake=",
+                                  gtav_speed_shake_key + 1) ==
+                        std::string::npos &&
+                    ini_text.find("GTAVSpeedShakeStrength=",
+                                  gtav_speed_shake_strength_key + 1) ==
+                        std::string::npos &&
+                    ini_text.find("GTAVSpeedShakeStartSpeedKmh=",
+                                  gtav_speed_shake_start_key + 1) ==
+                        std::string::npos &&
+                    ini_text.find("GTAVSpeedShakeFullSpeedKmh=",
+                                  gtav_speed_shake_full_key + 1) ==
+                        std::string::npos &&
+                    ini_text.find("GTAVITimeClock=1") != std::string::npos &&
+                    ini_text.find("GTAVITimeClockDayMinutes=144") !=
+                        std::string::npos &&
                     ini_text.find("gta_iv_car_camera=") ==
                         std::string::npos &&
                     ini_text.find("gta_iv_bike_camera=") ==
+                        std::string::npos &&
+                    ini_text.find("gtav_speed_shake=") ==
+                        std::string::npos &&
+                    ini_text.find("gtav_speed_shake_strength=") ==
+                        std::string::npos &&
+                    ini_text.find("gtav_speed_shake_start_speed_kmh=") ==
+                        std::string::npos &&
+                    ini_text.find("gtav_speed_shake_full_speed_kmh=") ==
+                        std::string::npos &&
+                    ini_text.find("gta_vi_time_clock=") ==
                         std::string::npos &&
                     !found_migrated_graphics_token && exact_tail &&
                     debug_section < logging_key && logging_key < crash_comment &&
@@ -1453,10 +1887,72 @@ int main(int argc, char* argv[]) {
                     !std::filesystem::exists(ConfigBackupPath(path)) &&
                     !std::filesystem::exists(
                         InGameLegacyConfigBackupPath(path)),
-                "v44 defaults should expose independent default-off GTA IV "
-                "car and bike cameras, keep "
-                "native texture filtering, exclude retired rendering controls, "
-                "and end exactly with the crash dump switch")) {
+                "v73 defaults should carry the format-version block, the "
+                "curated reference comments, the GTA IV camera pair, the "
+                "strength 180/70/150 GTA V speed shake, the 16x texture "
+                "filtering policy, the on GTA VI time clock at 144 real "
+                "minutes, and end exactly with the crash dump switch")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    // Round75 keys: a pre-v69 file carrying the vehicle-light-shadow and
+    // light-submit diagnostic keys must migrate to the current schema with
+    // every new value preserved and the version bumped.
+    {
+        const auto path =
+            GetTestTempRoot() / L"spatch-v68-vehicle-light-shadows.ini";
+        RemoveIfExists(path);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=69\n"
+            "[Shadows]\n"
+            "RestoreHeadlightShadows=1\n"
+            "RestoreSirenShadows=1\n"
+            "HeadlightShadowLightType=1\n"
+            "SirenShadowLightType=3\n"
+            "[Debug]\nLightSubmitEvents=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        const std::filesystem::path backup = ConfigBackupPath(path);
+        std::ifstream backup_stream(backup, std::ios::binary);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(
+                parsed.headlight_shadows &&
+                    parsed.siren_shadows &&
+                    parsed.headlight_shadow_light_type == 1 &&
+                    parsed.siren_shadow_light_type == 3 &&
+                    parsed.diag_light_submit_events &&
+                    report.source_version == 69 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    backup.filename() == L"SPatch-pre-v81.ini" &&
+                    backup_text == source_text &&
+                    parsed_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    parsed_text.find("HeadlightShadows=1") !=
+                        std::string::npos &&
+                    parsed_text.find("SirenShadows=1") !=
+                        std::string::npos &&
+                    parsed_text.find("RestoreHeadlightShadows=1") ==
+                        std::string::npos &&
+                    parsed_text.find("HeadlightShadowLightType=1") !=
+                        std::string::npos &&
+                    parsed_text.find("SirenShadowLightType=3") !=
+                        std::string::npos &&
+                    parsed_text.find("LightSubmitEvents=1") !=
+                        std::string::npos,
+                "round75 vehicle-light-shadow keys should migrate from a "
+                "v69 file with all values preserved and the v69 spellings "
+                "replaced by the v70 feature names")) {
             return EXIT_FAILURE;
         }
         RemoveIfExists(path);
@@ -1466,12 +1962,12 @@ int main(int argc, char* argv[]) {
          std::array{std::pair{0, 0}, std::pair{0, 1}, std::pair{1, 0},
                     std::pair{1, 1}}) {
         const auto path = GetTestTempRoot() /
-                          (L"spatch-v44-gtaiv-camera-combination-" +
+                          (L"spatch-v48-gtaiv-camera-combination-" +
                            std::to_wstring(car_value) + L"-" +
                            std::to_wstring(bike_value) + L".ini");
         RemoveIfExists(path);
         const std::string source_text =
-            "[SPatch]\nConfigVersion=44\n"
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
             "[Input]\nGTAIVCarCamera=" +
             std::to_string(car_value) + "\nGTAIVBikeCamera=" +
             std::to_string(bike_value) + "\n";
@@ -1500,16 +1996,242 @@ int main(int argc, char* argv[]) {
     }
 
     {
+        const auto path = GetTestTempRoot() /
+                          L"spatch-v65-chase-aim-camera-parse.ini";
+        RemoveIfExists(path);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Input]\nFixChaseAimCamera=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(
+                parsed.fix_chase_aim_camera == false &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    parsed_text == source_text &&
+                    !std::filesystem::exists(ConfigBackupPath(path)),
+                "FixChaseAimCamera=0 should parse without rewriting a current "
+                "config, and the field must default on when the key is absent")) {
+            return EXIT_FAILURE;
+        }
+
+        const auto default_path = GetTestTempRoot() /
+                                  L"spatch-v65-chase-aim-camera-default.ini";
+        RemoveIfExists(default_path);
+        {
+            // Loading a missing file generates the shipped template, which
+            // must carry the new key at its default.
+            const Config generated = LoadConfig(default_path, nullptr);
+            if (!Expect(generated.fix_chase_aim_camera == true,
+                        "FixChaseAimCamera must default to 1 (the clip is a "
+                        "defect) when the key is absent")) {
+                return EXIT_FAILURE;
+            }
+            std::ifstream generated_stream(default_path, std::ios::binary);
+            const std::string generated_text(
+                (std::istreambuf_iterator<char>(generated_stream)), {});
+            if (!Expect(
+                    generated_text.find("FixChaseAimCamera=") ==
+                        std::string::npos,
+                    "the shipped template must omit FixChaseAimCamera when it "
+                    "matches the default")) {
+                return EXIT_FAILURE;
+            }
+        }
+
+        const auto malformed_path = GetTestTempRoot() /
+                                    L"spatch-v65-chase-aim-camera-malformed.ini";
+        RemoveIfExists(malformed_path);
+        const std::string malformed_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Input]\nFixChaseAimCamera=true\n";
+        {
+            std::ofstream stream(malformed_path,
+                                 std::ios::binary | std::ios::trunc);
+            stream << malformed_text;
+        }
+        const Config malformed = LoadConfig(malformed_path, nullptr);
+        if (!Expect(malformed.fix_chase_aim_camera == true,
+                    "FixChaseAimCamera accepts only literal 0 and 1 and falls "
+                    "back to the default otherwise")) {
+            return EXIT_FAILURE;
+        }
+
+        const auto migrated_path = GetTestTempRoot() /
+                                   L"spatch-v64-chase-aim-camera-migrate.ini";
+        const auto migrated_backup = ConfigBackupPath(migrated_path);
+        RemoveIfExists(migrated_path);
+        RemoveIfExists(migrated_backup);
+        const std::string migrated_source =
+            "[SPatch]\nConfigVersion=64\n"
+            "[Input]\nFixChaseAimCamera=0\n";
+        {
+            std::ofstream stream(migrated_path,
+                                 std::ios::binary | std::ios::trunc);
+            stream << migrated_source;
+        }
+        ConfigLoadReport migrate_report{};
+        const Config migrated = LoadConfig(migrated_path, &migrate_report);
+        std::ifstream migrated_stream(migrated_path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        if (!Expect(
+                migrated.fix_chase_aim_camera == false &&
+                    migrate_report.source_version == 64 &&
+                    migrate_report.persistence ==
+                        ConfigPersistenceStatus::Migrated &&
+                    migrated_text.find("FixChaseAimCamera=0") !=
+                        std::string::npos &&
+                    migrated_text.find("ConfigVersion=" +
+                                       std::to_string(kConfigVersion)) !=
+                        std::string::npos &&
+                    std::filesystem::exists(migrated_backup),
+                "a v64 user choice of FixChaseAimCamera=0 must survive the "
+                "v65 migration rewrite")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(default_path);
+        RemoveIfExists(malformed_path);
+        RemoveIfExists(migrated_path);
+        RemoveIfExists(migrated_backup);
+    }
+
+    {
+        // v67: PushVoiceLinesFreeRoamOnly keeps the restored push lines
+        // quiet while a mission is running (UI mode == 2).
+        const auto path = GetTestTempRoot() /
+                          L"spatch-v67-push-voice-lines-parse.ini";
+        RemoveIfExists(path);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Gameplay]\nPushVoiceLinesFreeRoamOnly=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(
+                parsed.restore_push_voice_lines_free_roam_only == true &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    parsed_text == source_text &&
+                    !std::filesystem::exists(ConfigBackupPath(path)),
+                "PushVoiceLinesFreeRoamOnly=1 should parse without rewriting "
+                "a current config, and the field must default off when the "
+                "key is absent")) {
+            return EXIT_FAILURE;
+        }
+
+        const auto default_path = GetTestTempRoot() /
+                                  L"spatch-v67-push-voice-lines-default.ini";
+        RemoveIfExists(default_path);
+        {
+            // Loading a missing file generates the shipped template, which
+            // must carry the new key at its default.
+            const Config generated = LoadConfig(default_path, nullptr);
+            if (!Expect(generated.restore_push_voice_lines_free_roam_only == true,
+                        "PushVoiceLinesFreeRoamOnly must default to 1 when "
+                        "the key is absent")) {
+                return EXIT_FAILURE;
+            }
+            std::ifstream generated_stream(default_path, std::ios::binary);
+            const std::string generated_text(
+                (std::istreambuf_iterator<char>(generated_stream)), {});
+            if (!Expect(
+                    generated_text.find("PushVoiceLinesFreeRoamOnly=1") !=
+                        std::string::npos &&
+                        generated_text.find("PushVoiceLinesFreeRoamOnly=0") ==
+                            std::string::npos,
+                    "the shipped template must document "
+                    "PushVoiceLinesFreeRoamOnly=1 exactly once")) {
+                return EXIT_FAILURE;
+            }
+        }
+
+        const auto malformed_path = GetTestTempRoot() /
+                                    L"spatch-v67-push-voice-lines-malformed.ini";
+        RemoveIfExists(malformed_path);
+        const std::string malformed_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Gameplay]\nPushVoiceLinesFreeRoamOnly=2\n";
+        {
+            std::ofstream stream(malformed_path,
+                                 std::ios::binary | std::ios::trunc);
+            stream << malformed_text;
+        }
+        const Config malformed = LoadConfig(malformed_path, nullptr);
+        if (!Expect(malformed.restore_push_voice_lines_free_roam_only == true,
+                    "PushVoiceLinesFreeRoamOnly falls back to the default on "
+                    "non-boolean input (same lenient ReadBool as the other "
+                    "FreeRoamOnly keys)")) {
+            return EXIT_FAILURE;
+        }
+
+        const auto migrated_path = GetTestTempRoot() /
+                                   L"spatch-v66-push-voice-lines-migrate.ini";
+        const auto migrated_backup = ConfigBackupPath(migrated_path);
+        RemoveIfExists(migrated_path);
+        RemoveIfExists(migrated_backup);
+        const std::string migrated_source =
+            "[SPatch]\nConfigVersion=66\n"
+            "[Gameplay]\nPushVoiceLinesFreeRoamOnly=1\n";
+        {
+            std::ofstream stream(migrated_path,
+                                 std::ios::binary | std::ios::trunc);
+            stream << migrated_source;
+        }
+        ConfigLoadReport migrate_report{};
+        const Config migrated = LoadConfig(migrated_path, &migrate_report);
+        std::ifstream migrated_stream(migrated_path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        if (!Expect(
+                migrated.restore_push_voice_lines_free_roam_only == true &&
+                    migrate_report.source_version == 66 &&
+                    migrate_report.persistence ==
+                        ConfigPersistenceStatus::Migrated &&
+                    migrated_text.find("PushVoiceLinesFreeRoamOnly=1") !=
+                        std::string::npos &&
+                    migrated_text.find("ConfigVersion=" +
+                                       std::to_string(kConfigVersion)) !=
+                        std::string::npos &&
+                    std::filesystem::exists(migrated_backup),
+                "a v66 user choice of PushVoiceLinesFreeRoamOnly=1 must "
+                "survive the v67 migration rewrite")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(default_path);
+        RemoveIfExists(malformed_path);
+        RemoveIfExists(migrated_path);
+        RemoveIfExists(migrated_backup);
+    }
+
+    {
         constexpr std::array<std::string_view, 12> malformed_values{
             "",   "-1",    "2",   "01",  "+1", "true",
             "false", "on", "off", "yes", "no", "1junk"};
         for (std::size_t index = 0; index < malformed_values.size(); ++index) {
             const auto path = GetTestTempRoot() /
-                              (L"spatch-v44-gtaiv-bike-camera-malformed-" +
+                              (L"spatch-v48-gtaiv-bike-camera-malformed-" +
                                std::to_wstring(index) + L".ini");
             RemoveIfExists(path);
             const std::string source_text =
-                "[SPatch]\nConfigVersion=44\n"
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
                 "[Input]\nGTAIVCarCamera=1\nGTAIVBikeCamera=" +
                 std::string(malformed_values[index]) + "\n";
             {
@@ -1542,11 +2264,11 @@ int main(int argc, char* argv[]) {
             " 0 \t", "\t1 "};
         for (std::size_t index = 0; index < trimmed_values.size(); ++index) {
             const auto path = GetTestTempRoot() /
-                              (L"spatch-v44-gtaiv-bike-camera-trimmed-" +
+                              (L"spatch-v48-gtaiv-bike-camera-trimmed-" +
                                std::to_wstring(index) + L".ini");
             RemoveIfExists(path);
             const std::string source_text =
-                "[SPatch]\nConfigVersion=44\n"
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
                 "[Input]\nGTAIVBikeCamera=" +
                 std::string(trimmed_values[index]) + "\n";
             {
@@ -1578,11 +2300,11 @@ int main(int argc, char* argv[]) {
             "", "-1", "2", "true", "on", "yes", "1junk"};
         for (std::size_t index = 0; index < malformed_values.size(); ++index) {
             const auto path = GetTestTempRoot() /
-                              (L"spatch-v44-gtaiv-car-camera-malformed-" +
+                              (L"spatch-v48-gtaiv-car-camera-malformed-" +
                                std::to_wstring(index) + L".ini");
             RemoveIfExists(path);
             const std::string source_text =
-                "[SPatch]\nConfigVersion=44\n"
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
                 "[Input]\nGTAIVCarCamera=" +
                 std::string(malformed_values[index]) + "\n";
             {
@@ -1605,6 +2327,758 @@ int main(int argc, char* argv[]) {
                 return EXIT_FAILURE;
             }
             RemoveIfExists(path);
+        }
+    }
+
+    for (const int value : std::array{0, 1}) {
+        const auto path = GetTestTempRoot() /
+                          (L"spatch-v56-disable-controller-camera-autocenter-canonical-" +
+                           std::to_wstring(value) + L".ini");
+        RemoveIfExists(path);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Input]\nDisableControllerCameraAutocenter=" +
+            std::to_string(value) + "\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(
+                parsed.disable_controller_camera_autocenter == (value != 0) &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    parsed_text == source_text &&
+                    !std::filesystem::exists(ConfigBackupPath(path)),
+                "canonical DisableControllerCameraAutocenter 0/1 values should "
+                "parse without rewriting a current config")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        constexpr std::array<std::string_view, 12> malformed_values{
+            "",   "-1",    "2",   "01",  "+1", "true",
+            "false", "on", "off", "yes", "no", "1junk"};
+        for (std::size_t index = 0; index < malformed_values.size(); ++index) {
+            const auto path = GetTestTempRoot() /
+                              (L"spatch-v56-disable-controller-camera-autocenter-malformed-" +
+                               std::to_wstring(index) + L".ini");
+            RemoveIfExists(path);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+                "[Input]\nGTAIVBikeCamera=1\nDisableControllerCameraAutocenter=" +
+                std::string(malformed_values[index]) + "\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.gta_iv_bike_camera &&
+                        !parsed.disable_controller_camera_autocenter &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text,
+                    "DisableControllerCameraAutocenter should accept only literal "
+                    "0 and 1, fail closed independently, and leave a current file "
+                    "untouched")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        struct AutocenterAliasCase {
+            const wchar_t* filename;
+            const char* setting;
+            bool expected;
+        };
+        constexpr std::array<AutocenterAliasCase, 4> cases{{
+            {L"spatch-v56-disable-controller-camera-autocenter-alias-canonical-0.ini",
+             "DisableControllerCameraAutocenter=0\n", false},
+            {L"spatch-v56-disable-controller-camera-autocenter-alias-canonical-1.ini",
+             "DisableControllerCameraAutocenter=1\n", true},
+            {L"spatch-v56-disable-controller-camera-autocenter-alias-snake-0.ini",
+             "disable_controller_camera_autocenter=0\n", false},
+            {L"spatch-v56-disable-controller-camera-autocenter-alias-snake-1.ini",
+             "disable_controller_camera_autocenter=1\n", true},
+        }};
+
+        for (const AutocenterAliasCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            const std::string source_text =
+                std::string("[SPatch]\nConfigVersion=") + std::to_string(kConfigVersion) + "\n[Input]\n" +
+                test_case.setting;
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.disable_controller_camera_autocenter == test_case.expected &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text &&
+                        !std::filesystem::exists(ConfigBackupPath(path)),
+                    "DisableControllerCameraAutocenter canonical and snake_case "
+                    "spellings should parse without rewriting a current config")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    for (const int value : std::array{0, 1}) {
+        const auto path = GetTestTempRoot() /
+                          (L"spatch-v56-disable-onfoot-camera-autocenter-canonical-" +
+                           std::to_wstring(value) + L".ini");
+        RemoveIfExists(path);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Input]\nDisableOnFootCameraAutocenter=" +
+            std::to_string(value) + "\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(
+                parsed.disable_onfoot_camera_autocenter == (value != 0) &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    parsed_text == source_text &&
+                    !std::filesystem::exists(ConfigBackupPath(path)),
+                "canonical DisableOnFootCameraAutocenter 0/1 values should "
+                "parse without rewriting a current config")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        constexpr std::array<std::string_view, 12> malformed_values{
+            "",   "-1",    "2",   "01",  "+1", "true",
+            "false", "on", "off", "yes", "no", "1junk"};
+        for (std::size_t index = 0; index < malformed_values.size(); ++index) {
+            const auto path = GetTestTempRoot() /
+                              (L"spatch-v56-disable-onfoot-camera-autocenter-malformed-" +
+                               std::to_wstring(index) + L".ini");
+            RemoveIfExists(path);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+                "[Input]\nGTAIVBikeCamera=1\nDisableOnFootCameraAutocenter=" +
+                std::string(malformed_values[index]) + "\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.gta_iv_bike_camera &&
+                        !parsed.disable_onfoot_camera_autocenter &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text,
+                    "DisableOnFootCameraAutocenter should accept only literal "
+                    "0 and 1, fail closed independently, and leave a current file "
+                    "untouched")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        struct OnFootAutocenterAliasCase {
+            const wchar_t* filename;
+            const char* setting;
+            bool expected;
+        };
+        constexpr std::array<OnFootAutocenterAliasCase, 4> cases{{
+            {L"spatch-v56-disable-onfoot-camera-autocenter-alias-canonical-0.ini",
+             "DisableOnFootCameraAutocenter=0\n", false},
+            {L"spatch-v56-disable-onfoot-camera-autocenter-alias-canonical-1.ini",
+             "DisableOnFootCameraAutocenter=1\n", true},
+            {L"spatch-v56-disable-onfoot-camera-autocenter-alias-snake-0.ini",
+             "disable_onfoot_camera_autocenter=0\n", false},
+            {L"spatch-v56-disable-onfoot-camera-autocenter-alias-snake-1.ini",
+             "disable_onfoot_camera_autocenter=1\n", true},
+        }};
+
+        for (const OnFootAutocenterAliasCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            const std::string source_text =
+                std::string("[SPatch]\nConfigVersion=") + std::to_string(kConfigVersion) + "\n[Input]\n" +
+                test_case.setting;
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.disable_onfoot_camera_autocenter == test_case.expected &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text &&
+                        !std::filesystem::exists(ConfigBackupPath(path)),
+                    "DisableOnFootCameraAutocenter canonical and snake_case "
+                    "spellings should parse without rewriting a current config")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+    {
+        struct CurrentSpeedShakeCase {
+            const wchar_t* filename;
+            const char* setting;
+            bool expected;
+        };
+        constexpr std::array<CurrentSpeedShakeCase, 4> cases{{
+            {L"spatch-v48-gtav-speed-shake-canonical-0.ini",
+             "GTAVSpeedShake=0\n", false},
+            {L"spatch-v48-gtav-speed-shake-canonical-1.ini",
+             "GTAVSpeedShake=1\n", true},
+            {L"spatch-v48-gtav-speed-shake-alias-0.ini",
+             "gtav_speed_shake=0\n", false},
+            {L"spatch-v48-gtav-speed-shake-alias-1.ini",
+             "gtav_speed_shake=1\n", true},
+        }};
+
+        for (const CurrentSpeedShakeCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            const std::string source_text =
+                std::string("[SPatch]\nConfigVersion=") +
+                std::to_string(kConfigVersion) +
+                "\n[Input]\nGTAIVCarCamera=1\nGTAIVBikeCamera=1\n" +
+                test_case.setting;
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.gta_iv_car_camera &&
+                        parsed.gta_iv_bike_camera &&
+                        parsed.gtav_speed_shake == test_case.expected &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text &&
+                        !std::filesystem::exists(ConfigBackupPath(path)),
+                    "current canonical and internal-alias GTA V speed-shake "
+                    "values should parse independently without rewriting the "
+                    "config")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        constexpr std::array<std::string_view, 12> malformed_values{
+            "",      "-1",   "2",   "01",  "+1", "true",
+            "false", "on",   "off", "yes", "no", "1junk"};
+        for (std::size_t index = 0; index < malformed_values.size(); ++index) {
+            const auto path = GetTestTempRoot() /
+                              (L"spatch-v48-gtav-speed-shake-malformed-" +
+                               std::to_wstring(index) + L".ini");
+            RemoveIfExists(path);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+                "[Input]\nGTAIVCarCamera=1\nGTAIVBikeCamera=1\n"
+                "GTAVSpeedShake=" +
+                std::string(malformed_values[index]) + "\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.gta_iv_car_camera &&
+                        parsed.gta_iv_bike_camera &&
+                        !parsed.gtav_speed_shake &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text,
+                    "GTAVSpeedShake should accept only literal 0 and 1, use "
+                    "its disabled fallback for malformed input, and remain "
+                    "independent of both GTA-IV camera options")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        constexpr std::array<std::pair<std::string_view, bool>, 2>
+            trimmed_values{{{" 0 \t", false}, {"\t1 ", true}}};
+        for (std::size_t index = 0; index < trimmed_values.size(); ++index) {
+            const auto path = GetTestTempRoot() /
+                              (L"spatch-v48-gtav-speed-shake-trimmed-" +
+                               std::to_wstring(index) + L".ini");
+            RemoveIfExists(path);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+                "[Input]\nGTAVSpeedShake=" +
+                std::string(trimmed_values[index].first) + "\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    parsed.gtav_speed_shake == trimmed_values[index].second &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text,
+                    "GTAVSpeedShake should trim surrounding whitespace but "
+                    "otherwise require literal 0 or 1")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        struct SpeedShakeMigrationCase {
+            const wchar_t* filename;
+            const char* settings;
+            bool expected;
+        };
+        constexpr std::array<SpeedShakeMigrationCase, 8> cases{{
+            {L"spatch-v44-gtav-speed-shake-absent.ini", "", false},
+            {L"spatch-v44-gtav-speed-shake-spatch-canonical.ini",
+             "GTAVSpeedShake=1\n", true},
+            {L"spatch-v44-gtav-speed-shake-spatch-alias.ini",
+             "gtav_speed_shake=1\n", true},
+            {L"spatch-v44-gtav-speed-shake-input-canonical.ini",
+             "[Input]\nGTAVSpeedShake=1\n", true},
+            {L"spatch-v44-gtav-speed-shake-input-alias.ini",
+             "[Input]\ngtav_speed_shake=1\n", true},
+            {L"spatch-v44-gtav-speed-shake-canonical-precedence.ini",
+             "gtav_speed_shake=1\n"
+             "[Input]\nGTAVSpeedShake=0\ngtav_speed_shake=1\n",
+             false},
+            {L"spatch-v44-gtav-speed-shake-malformed-precedence.ini",
+             "gtav_speed_shake=1\n"
+             "[Input]\nGTAVSpeedShake=true\ngtav_speed_shake=1\n",
+             false},
+            {L"spatch-v44-gtav-speed-shake-near-aliases.ini",
+             "[Input]\ngta_v_speed_shake=1\ngtav_vehicle_shake=1\n",
+             false},
+        }};
+
+        for (const SpeedShakeMigrationCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            const auto backup = ConfigBackupPath(path);
+            RemoveIfExists(path);
+            RemoveIfExists(backup);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=44\n" +
+                std::string(test_case.settings);
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config migrated = LoadConfig(path, &report);
+            std::ifstream migrated_stream(path, std::ios::binary);
+            const std::string migrated_text(
+                (std::istreambuf_iterator<char>(migrated_stream)), {});
+            std::ifstream backup_stream(backup, std::ios::binary);
+            const std::string backup_text(
+                (std::istreambuf_iterator<char>(backup_stream)), {});
+            ConfigLoadReport reload_report{};
+            const Config reloaded = LoadConfig(path, &reload_report);
+            const std::size_t canonical = migrated_text.find(
+                std::string("GTAVSpeedShake=") +
+                (test_case.expected ? "1" : "0"));
+            if (!Expect(
+                    migrated.gtav_speed_shake == test_case.expected &&
+                        reloaded.gtav_speed_shake == test_case.expected &&
+                        report.source_version == 44 &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Migrated &&
+                        reload_report.source_version == kConfigVersion &&
+                        reload_report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        backup.filename() == L"SPatch-pre-v81.ini" &&
+                        backup_text == source_text &&
+                        migrated_text.find("ConfigVersion=81") !=
+                            std::string::npos &&
+                        canonical != std::string::npos &&
+                        migrated_text.find("GTAVSpeedShake=",
+                                           canonical + 1) ==
+                            std::string::npos &&
+                        migrated_text.find("gtav_speed_shake=") ==
+                            std::string::npos &&
+                        migrated_text.ends_with(
+                            "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
+                            "WriteCrashDumps=1") &&
+                        !HasInGameConfigWorkResidue(path),
+                    "v44 GTA V speed-shake absence, canonical values, internal "
+                    "alias, and canonical precedence should migrate once to "
+                    "the v48 disabled-by-default schema")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+            RemoveIfExists(backup);
+        }
+    }
+
+    {
+        struct SpeedShakeTuningCase {
+            const wchar_t* filename;
+            const char* input;
+            int expected_strength;
+            int expected_start_kmh;
+            int expected_full_kmh;
+        };
+        constexpr std::array cases{
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-canonical.ini",
+                "GTAVSpeedShakeStrength=275\n"
+                "GTAVSpeedShakeStartSpeedKmh=120\n"
+                "GTAVSpeedShakeFullSpeedKmh=240\n",
+                275, 120, 240},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-aliases.ini",
+                "gtav_speed_shake_strength=200\n"
+                "gtav_speed_shake_start_speed_kmh=80\n"
+                "gtav_speed_shake_full_speed_kmh=180\n",
+                200, 80, 180},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-canonical-precedence.ini",
+                "gtav_speed_shake_strength=200\n"
+                "gtav_speed_shake_start_speed_kmh=80\n"
+                "gtav_speed_shake_full_speed_kmh=180\n"
+                "GTAVSpeedShakeStrength=150\n"
+                "GTAVSpeedShakeStartSpeedKmh=100\n"
+                "GTAVSpeedShakeFullSpeedKmh=200\n",
+                150, 100, 200},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-clamps.ini",
+                "GTAVSpeedShakeStrength=999\n"
+                "GTAVSpeedShakeStartSpeedKmh=-50\n"
+                "GTAVSpeedShakeFullSpeedKmh=999\n",
+                300, 0, 400},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-malformed.ini",
+                "GTAVSpeedShakeStrength=125junk\n"
+                "GTAVSpeedShakeStartSpeedKmh=bad\n"
+                "GTAVSpeedShakeFullSpeedKmh=\n",
+                180, 70, 150},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-order-equal.ini",
+                "GTAVSpeedShakeStrength=-1\n"
+                "GTAVSpeedShakeStartSpeedKmh=200\n"
+                "GTAVSpeedShakeFullSpeedKmh=200\n",
+                0, 70, 150},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-order-reversed.ini",
+                "GTAVSpeedShakeStrength=301\n"
+                "GTAVSpeedShakeStartSpeedKmh=300\n"
+                "GTAVSpeedShakeFullSpeedKmh=100\n",
+                300, 70, 150},
+            SpeedShakeTuningCase{
+                L"spatch-v48-speed-shake-tuning-order-after-clamp.ini",
+                "GTAVSpeedShakeStrength=0\n"
+                "GTAVSpeedShakeStartSpeedKmh=401\n"
+                "GTAVSpeedShakeFullSpeedKmh=999\n",
+                0, 70, 150},
+        };
+
+        for (const SpeedShakeTuningCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            const std::string source_text =
+                std::string("[SPatch]\nConfigVersion=") + std::to_string(kConfigVersion) + "\n[Input]\n" +
+                test_case.input;
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+
+            ConfigLoadReport report{};
+            const Config parsed = LoadConfig(path, &report);
+            std::ifstream parsed_stream(path, std::ios::binary);
+            const std::string parsed_text(
+                (std::istreambuf_iterator<char>(parsed_stream)), {});
+            if (!Expect(
+                    !parsed.gtav_speed_shake &&
+                        parsed.gtav_speed_shake_strength_percent ==
+                            test_case.expected_strength &&
+                        parsed.gtav_speed_shake_start_speed_kmh ==
+                            test_case.expected_start_kmh &&
+                        parsed.gtav_speed_shake_full_speed_kmh ==
+                            test_case.expected_full_kmh &&
+                        report.source_version == kConfigVersion &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text &&
+                        !std::filesystem::exists(ConfigBackupPath(path)),
+                    "current v48 speed-shake tuning should honor canonical "
+                    "precedence, strict parsing, individual clamps, and the "
+                    "atomic ordered-pair fallback without enabling the master "
+                    "switch or rewriting the file")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        struct SpeedShakeMigrationCase {
+            const wchar_t* filename;
+            const char* input;
+            int expected_strength;
+            int expected_start_kmh;
+            int expected_full_kmh;
+        };
+        constexpr std::array cases{
+            SpeedShakeMigrationCase{
+                L"spatch-v45-to-v48-speed-shake-tuning-canonical.ini",
+                "GTAVSpeedShake=1\n"
+                "GTAVSpeedShakeStrength=210\n"
+                "GTAVSpeedShakeStartSpeedKmh=75\n"
+                "GTAVSpeedShakeFullSpeedKmh=190\n",
+                210, 75, 190},
+            SpeedShakeMigrationCase{
+                L"spatch-v45-to-v48-speed-shake-tuning-alias.ini",
+                "GTAVSpeedShake=0\n"
+                "gtav_speed_shake_strength=175\n"
+                "gtav_speed_shake_start_speed_kmh=100\n"
+                "gtav_speed_shake_full_speed_kmh=250\n",
+                175, 100, 250},
+            SpeedShakeMigrationCase{
+                L"spatch-v45-to-v48-speed-shake-tuning-absent.ini",
+                "GTAVSpeedShake=0\n", 180, 70, 150},
+            SpeedShakeMigrationCase{
+                L"spatch-v45-to-v48-speed-shake-tuning-invalid-pair.ini",
+                "GTAVSpeedShake=0\n"
+                "GTAVSpeedShakeStrength=999\n"
+                "GTAVSpeedShakeStartSpeedKmh=350\n"
+                "GTAVSpeedShakeFullSpeedKmh=100\n",
+                300, 70, 150},
+        };
+
+        for (const SpeedShakeMigrationCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            RemoveIfExists(ConfigBackupPath(path));
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << "[SPatch]\nConfigVersion=45\n[Input]\n"
+                       << test_case.input
+                       << "[Debug]\nWriteCrashDumps=1\n";
+            }
+
+            ConfigLoadReport report{};
+            const Config migrated = LoadConfig(path, &report);
+            const auto backup = ConfigBackupPath(path);
+            std::ifstream migrated_stream(path, std::ios::binary);
+            const std::string migrated_text(
+                (std::istreambuf_iterator<char>(migrated_stream)), {});
+            ConfigLoadReport reload_report{};
+            const Config reloaded = LoadConfig(path, &reload_report);
+            if (!Expect(
+                    migrated.gtav_speed_shake_strength_percent ==
+                            test_case.expected_strength &&
+                        migrated.gtav_speed_shake_start_speed_kmh ==
+                            test_case.expected_start_kmh &&
+                        migrated.gtav_speed_shake_full_speed_kmh ==
+                            test_case.expected_full_kmh &&
+                        reloaded.gtav_speed_shake_strength_percent ==
+                            test_case.expected_strength &&
+                        reloaded.gtav_speed_shake_start_speed_kmh ==
+                            test_case.expected_start_kmh &&
+                        reloaded.gtav_speed_shake_full_speed_kmh ==
+                            test_case.expected_full_kmh &&
+                        report.source_version == 45 &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Migrated &&
+                        reload_report.source_version == kConfigVersion &&
+                        reload_report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        backup.filename() == L"SPatch-pre-v81.ini" &&
+                        std::filesystem::exists(backup) &&
+                        migrated_text.find("ConfigVersion=81") !=
+                            std::string::npos &&
+                        migrated_text.find(
+                            "GTAVSpeedShakeStrength=" +
+                            std::to_string(test_case.expected_strength)) !=
+                            std::string::npos &&
+                        migrated_text.find(
+                            "GTAVSpeedShakeStartSpeedKmh=" +
+                            std::to_string(test_case.expected_start_kmh)) !=
+                            std::string::npos &&
+                        migrated_text.find(
+                            "GTAVSpeedShakeFullSpeedKmh=" +
+                            std::to_string(test_case.expected_full_kmh)) !=
+                            std::string::npos &&
+                        migrated_text.find("gtav_speed_shake_strength=") ==
+                            std::string::npos &&
+                        migrated_text.find(
+                            "gtav_speed_shake_start_speed_kmh=") ==
+                            std::string::npos &&
+                        migrated_text.find(
+                            "gtav_speed_shake_full_speed_kmh=") ==
+                            std::string::npos &&
+                        migrated_text.ends_with(
+                            "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
+                            "WriteCrashDumps=1") &&
+                        !HasInGameConfigWorkResidue(path),
+                    "v45 speed-shake tuning should migrate once, preserve "
+                    "valid explicit values, normalize invalid or absent "
+                    "values, remove aliases, and retain WriteCrashDumps at "
+                    "literal EOF")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+            RemoveIfExists(backup);
+        }
+    }
+
+    {
+        struct StabilityV46ToV48MigrationCase {
+            const wchar_t* filename;
+            std::string input;
+            bool expected_online_probe;
+            bool expected_activity_timer;
+            const char* expected_online_text;
+            const char* expected_timer_text;
+        };
+        const std::array<StabilityV46ToV48MigrationCase, 2> v48_cases{{
+            StabilityV46ToV48MigrationCase{
+                L"spatch-v46-to-v48-stability-absent.ini",
+                "",
+                true,
+                true,
+                "FixOnlineProbeStall=1",
+                "FixFrameCountedActivityTimer=1"},
+            StabilityV46ToV48MigrationCase{
+                L"spatch-v46-to-v48-stability-explicit-off.ini",
+                "FixOnlineProbeStall=0\n"
+                "FixFrameCountedActivityTimer=0\n",
+                false,
+                false,
+                "FixOnlineProbeStall=0",
+                "FixFrameCountedActivityTimer=0"},
+        }};
+        for (const StabilityV46ToV48MigrationCase& test_case : v48_cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            RemoveIfExists(ConfigBackupPath(path));
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << "[SPatch]\nConfigVersion=46\n[Stability]\n"
+                       << test_case.input
+                       << "[Debug]\nWriteCrashDumps=1\n";
+            }
+            ConfigLoadReport report{};
+            const Config migrated = LoadConfig(path, &report);
+            const auto backup = ConfigBackupPath(path);
+            std::ifstream migrated_stream(path, std::ios::binary);
+            const std::string migrated_text(
+                (std::istreambuf_iterator<char>(migrated_stream)), {});
+            ConfigLoadReport reload_report{};
+            const Config reloaded = LoadConfig(path, &reload_report);
+            if (!Expect(
+                    report.source_version == 46 &&
+                        report.persistence ==
+                            ConfigPersistenceStatus::Migrated &&
+                        reload_report.source_version == kConfigVersion &&
+                        reload_report.persistence ==
+                            ConfigPersistenceStatus::Unchanged &&
+                        migrated.fix_online_probe_stall ==
+                            test_case.expected_online_probe &&
+                        migrated.fix_frame_counted_activity_timer ==
+                            test_case.expected_activity_timer &&
+                        reloaded.fix_online_probe_stall ==
+                            test_case.expected_online_probe &&
+                        reloaded.fix_frame_counted_activity_timer ==
+                            test_case.expected_activity_timer &&
+                        backup.filename() == L"SPatch-pre-v81.ini" &&
+                        std::filesystem::exists(backup) &&
+                        migrated_text.find("ConfigVersion=81") !=
+                            std::string::npos &&
+                        migrated_text.find(test_case.expected_online_text) !=
+                            std::string::npos &&
+                        migrated_text.find(test_case.expected_timer_text) !=
+                            std::string::npos &&
+                        migrated_text.ends_with(
+                            "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
+                            "WriteCrashDumps=1"),
+                    "v46 stability keys should migrate through the current v48 "
+                    "schema with v47 defaults "
+                    "for absent keys and exact preservation of explicit "
+                    "choices")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+            RemoveIfExists(backup);
         }
     }
 
@@ -1772,10 +3246,10 @@ int main(int argc, char* argv[]) {
                         reload_report.source_version == kConfigVersion &&
                         reload_report.persistence ==
                             ConfigPersistenceStatus::Unchanged &&
-                        backup.filename() == L"SPatch-pre-v44.ini" &&
+                        backup.filename() == L"SPatch-pre-v81.ini" &&
                         backup_text == source_text &&
                         reloaded_text == migrated_text &&
-                        migrated_text.find("ConfigVersion=44") !=
+                        migrated_text.find("ConfigVersion=81") !=
                             std::string::npos &&
                         canonical_car != std::string::npos &&
                         migrated_text.find("GTAIVCarCamera=",
@@ -1790,12 +3264,14 @@ int main(int argc, char* argv[]) {
                         migrated_text.find("gta_iv_bike_camera=") ==
                             std::string::npos &&
                         migrated_text.ends_with(
-                            "; Write a small diagnostic dump if the game crashes.\n"
+                            "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
                             "WriteCrashDumps=1") &&
                         !HasInGameConfigWorkResidue(path),
                     "v43 GTA IV bike-camera absence, canonical values, sole "
                     "snake alias, and canonical Input precedence should "
-                    "migrate once to v44 without alias leakage")) {
+                    "migrate once to the current v48 schema without alias "
+                    "leakage")) {
                 return EXIT_FAILURE;
             }
             RemoveIfExists(path);
@@ -1805,7 +3281,7 @@ int main(int argc, char* argv[]) {
 
     {
         const auto path = MakeTempIniPath(
-            L"spatch-v44-gtaiv-car-camera-regeneration.ini");
+            L"spatch-v48-gtaiv-car-camera-regeneration.ini");
         RemoveIfExists(path);
         if (!Expect(WriteBoolValue(path, L"gta_iv_car_camera", true),
                     "the GTA IV car-camera persistence helper should regenerate "
@@ -1844,7 +3320,7 @@ int main(int argc, char* argv[]) {
 
     {
         const auto path = MakeTempIniPath(
-            L"spatch-v44-gtaiv-bike-camera-regeneration.ini");
+            L"spatch-v48-gtaiv-bike-camera-regeneration.ini");
         RemoveIfExists(path);
         if (!Expect(WriteBoolValue(path, L"gta_iv_bike_camera", true),
                     "the GTA IV bike-camera persistence helper should "
@@ -1882,16 +3358,114 @@ int main(int argc, char* argv[]) {
     }
 
     {
+        const auto path = MakeTempIniPath(
+            L"spatch-v48-gtav-speed-shake-regeneration.ini");
+        RemoveIfExists(path);
+        if (!Expect(WriteBoolValue(path, L"gtav_speed_shake", true),
+                    "the GTA V speed-shake persistence helper should "
+                    "regenerate a missing canonical config")) {
+            return EXIT_FAILURE;
+        }
+
+        ConfigLoadReport report{};
+        const Config reloaded = LoadConfig(path, &report);
+        std::ifstream stream(path, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(stream)), {});
+        const std::size_t canonical = text.find("GTAVSpeedShake=1");
+        const std::size_t crash_dump_key = text.rfind("WriteCrashDumps=1");
+        if (!Expect(
+                reloaded.gtav_speed_shake &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    canonical != std::string::npos &&
+                    text.find("GTAVSpeedShake=", canonical + 1) ==
+                        std::string::npos &&
+                    text.find("gtav_speed_shake=") == std::string::npos &&
+                    crash_dump_key != std::string::npos &&
+                    text.find_first_not_of(
+                        "\r\n", crash_dump_key + std::string_view(
+                                                     "WriteCrashDumps=1")
+                                                     .size()) ==
+                        std::string::npos &&
+                    !std::filesystem::exists(ConfigBackupPath(path)),
+                "speed-shake regeneration should write only the canonical "
+                "Input key, reload true, and retain WriteCrashDumps as the "
+                "literal final key")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        const auto path = MakeTempIniPath(
+            L"spatch-v48-gtav-speed-shake-tuning-regeneration.ini");
+        RemoveIfExists(path);
+        if (!Expect(
+                WriteIntValue(path, L"gtav_speed_shake_strength", 240) &&
+                    WriteIntValue(path,
+                                  L"gtav_speed_shake_start_speed_kmh", 110) &&
+                    WriteIntValue(path,
+                                  L"gtav_speed_shake_full_speed_kmh", 220),
+                "the GTA V speed-shake tuning persistence helpers should "
+                "regenerate a missing canonical config")) {
+            return EXIT_FAILURE;
+        }
+
+        ConfigLoadReport report{};
+        const Config reloaded = LoadConfig(path, &report);
+        std::ifstream stream(path, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(stream)), {});
+        const std::size_t strength =
+            text.find("GTAVSpeedShakeStrength=240");
+        const std::size_t start =
+            text.find("GTAVSpeedShakeStartSpeedKmh=110", strength);
+        const std::size_t full =
+            text.find("GTAVSpeedShakeFullSpeedKmh=220", start);
+        const std::size_t crash_dump_key = text.rfind("WriteCrashDumps=1");
+        if (!Expect(
+                !reloaded.gtav_speed_shake &&
+                    reloaded.gtav_speed_shake_strength_percent == 240 &&
+                    reloaded.gtav_speed_shake_start_speed_kmh == 110 &&
+                    reloaded.gtav_speed_shake_full_speed_kmh == 220 &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    strength != std::string::npos &&
+                    start != std::string::npos && full != std::string::npos &&
+                    text.find("GTAVSpeedShakeStrength=", strength + 1) ==
+                        std::string::npos &&
+                    text.find("GTAVSpeedShakeStartSpeedKmh=", start + 1) ==
+                        std::string::npos &&
+                    text.find("GTAVSpeedShakeFullSpeedKmh=", full + 1) ==
+                        std::string::npos &&
+                    text.find("gtav_speed_shake_strength=") ==
+                        std::string::npos &&
+                    text.find("gtav_speed_shake_start_speed_kmh=") ==
+                        std::string::npos &&
+                    text.find("gtav_speed_shake_full_speed_kmh=") ==
+                        std::string::npos &&
+                    crash_dump_key != std::string::npos &&
+                    text.find_first_not_of(
+                        "\r\n", crash_dump_key + std::string_view(
+                                                     "WriteCrashDumps=1")
+                                                     .size()) ==
+                        std::string::npos &&
+                    !std::filesystem::exists(ConfigBackupPath(path)),
+                "speed-shake tuning regeneration should route snake aliases "
+                "to one canonical Input key each, reload all values without "
+                "enabling the master switch, and retain WriteCrashDumps at "
+                "literal EOF")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
         struct MigratedGraphicsKeyCase {
             const char* section;
             const char* key;
         };
         constexpr std::array cases{
-            MigratedGraphicsKeyCase{"Tonemapping", "AgX"},
-            MigratedGraphicsKeyCase{"Tonemapping", "AgXLook"},
-            MigratedGraphicsKeyCase{"Tonemapping", "AgXStrength"},
-            MigratedGraphicsKeyCase{"Tonemapping", "AgXExposure"},
-            MigratedGraphicsKeyCase{"Shadows", "ShadowResolution"},
+           MigratedGraphicsKeyCase{"Shadows", "ShadowResolution"},
             MigratedGraphicsKeyCase{"AmbientOcclusion", "AmbientOcclusion"},
             MigratedGraphicsKeyCase{"AmbientOcclusion", "SDAOQuality"},
             MigratedGraphicsKeyCase{"GlobalIllumination", "GlobalIllumination"},
@@ -1918,7 +3492,8 @@ int main(int argc, char* argv[]) {
             RemoveIfExists(path);
             RemoveIfExists(backup);
             const std::string source_text =
-                "[SPatch]\r\nConfigVersion=44\r\nEnabled=0\r\n[" +
+                std::string("[SPatch]\r\nConfigVersion=") +
+                std::to_string(kConfigVersion) + "\r\nEnabled=0\r\n[" +
                 std::string(cases[index].section) + "]\r\n" +
                 cases[index].key + "=\r\n";
             {
@@ -1945,7 +3520,7 @@ int main(int argc, char* argv[]) {
                                 InGameLegacyConfigBackupPath(path)) &&
                             reload_report.persistence ==
                                 ConfigPersistenceStatus::Unchanged,
-                        "every exact migrated renderer key should preserve the source bytes "
+                        "every exact migrated ShenLong key should preserve the source bytes "
                         "outside the game directory and be removed by the v42 rewrite")) {
                 return EXIT_FAILURE;
             }
@@ -1959,8 +3534,9 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(near_match_path);
         RemoveIfExists(near_match_backup);
         const std::string near_match_text =
-            "[SPatch]\nConfigVersion=44\nEnabled=1\n"
-            "[MaterialScattering]\nWaterScatteringSuffix=1\n";
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\nEnabled=1\n[MaterialScattering]\nWaterScatteringSuffix=1\n";
         {
             std::ofstream stream(
                 near_match_path, std::ios::binary | std::ios::trunc);
@@ -1990,7 +3566,7 @@ int main(int argc, char* argv[]) {
                            std::to_wstring(value) + L".ini");
         RemoveIfExists(path);
         const std::string source_text =
-            "[SPatch]\nConfigVersion=44\n"
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
             "[TextureFiltering]\nAnisotropicFiltering=" +
             std::to_string(value) +
             "\nForceAnisotropicFiltering=0\n";
@@ -2028,7 +3604,7 @@ int main(int argc, char* argv[]) {
                            std::to_wstring(value.size()) + L".ini");
         RemoveIfExists(path);
         const std::string source_text =
-            "[SPatch]\nConfigVersion=44\n"
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
             "[TextureFiltering]\nAnisotropicFiltering=" +
             std::string(value) + "\n";
         {
@@ -2084,7 +3660,7 @@ int main(int argc, char* argv[]) {
             RemoveIfExists(path);
             RemoveIfExists(backup);
             const TextureAliasCase& test_case = cases[index];
-            std::string source_text = "[SPatch]\nConfigVersion=44\n";
+            std::string source_text = "[SPatch]\nConfigVersion=62\n";
             if (std::string_view(test_case.section) != "SPatch") {
                 source_text += "[" + std::string(test_case.section) + "]\n";
             }
@@ -2154,7 +3730,7 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(backup);
         const std::string source_text =
             "[SPatch]\n"
-            "ConfigVersion=44\n"
+            "ConfigVersion=62\n"
             "AnisotropicFiltering=4\n"
             "ForceAnisotropicFiltering=0\n"
             "anisotropic_filtering=8\n"
@@ -2268,7 +3844,7 @@ int main(int argc, char* argv[]) {
                         reload_report.source_version == kConfigVersion &&
                         reload_report.persistence ==
                             ConfigPersistenceStatus::Unchanged &&
-                        migrated_text.find("ConfigVersion=44") !=
+                        migrated_text.find("ConfigVersion=81") !=
                             std::string::npos &&
                         migrated_text.find("[Renderer]") ==
                             std::string::npos &&
@@ -2298,10 +3874,9 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         RemoveIfExists(backup);
         const std::string source_text =
-            "[SPatch]\n"
-            "ConfigVersion=44\n"
-            "Enabled=0\n"
-            "fix_frame_counted_activity_timer=1\n"
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\nEnabled=0\nfix_frame_counted_activity_timer=1\n"
             "fix_frame_counted_smoothing=1\n"
             "fix_id3_tag_divide=1\n"
             "fix_pathfinding_divide=1\n"
@@ -2402,7 +3977,193 @@ int main(int argc, char* argv[]) {
                     retired_names_removed &&
                     backup_text == source_text &&
                     reloaded_text == migrated_text,
-                "current v44 retired unverified settings should be ignored "
+                "current v48 retired unverified settings should be ignored "
+                "and removed by one backed-up migration")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // The GTA IV pedestrian-density curve was removed outright: a
+        // current-version file carrying any of its 8 spellings is rewritten
+        // once with them gone, keeping everything else.
+        const auto path =
+            MakeTempIniPath(L"spatch-v67-retired-ped-density-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\n[Graphics]\n"
+            "GTAIVPedDensityCurve=1\n"
+            "GTAIVPedDensityStrengthPercent=150\n"
+            "GTAIVPedDensityMinScalePercent=10\n"
+            "GTAIVPedDensityMaxScalePercent=400\n"
+            "gtaiv_ped_density_curve=1\n"
+            "gtaiv_ped_density_strength_percent=150\n"
+            "gtaiv_ped_density_min_scale_percent=10\n"
+            "gtaiv_ped_density_max_scale_percent=400\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        (void)migrated;
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        std::ifstream backup_stream(backup, std::ios::binary);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        (void)reloaded;
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        constexpr std::array<const char*, 8> retired_names{
+            "GTAIVPedDensityCurve=",
+            "GTAIVPedDensityStrengthPercent=",
+            "GTAIVPedDensityMinScalePercent=",
+            "GTAIVPedDensityMaxScalePercent=",
+            "gtaiv_ped_density_curve=",
+            "gtaiv_ped_density_strength_percent=",
+            "gtaiv_ped_density_min_scale_percent=",
+            "gtaiv_ped_density_max_scale_percent=",
+        };
+        bool retired_names_removed = true;
+        for (const char* retired_name : retired_names) {
+            retired_names_removed &=
+                migrated_text.find(retired_name) == std::string::npos;
+        }
+        if (!Expect(
+                report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    retired_names_removed &&
+                    backup_text == source_text &&
+                    reloaded_text == migrated_text,
+                "current retired ped-density settings should be ignored "
+                "and removed by one backed-up migration")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // The NFS 2015 camera was removed outright: a current-version file
+        // carrying any of its 30 spellings is rewritten once with them gone,
+        // keeping everything else.
+        const auto path =
+            MakeTempIniPath(L"spatch-v67-retired-nfs2015-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\n[Input]\n"
+            "NFS2015Camera=1\n"
+            "NFS2015CameraDistancePercent=150\n"
+            "NFS2015CameraHeightDropCm=200\n"
+            "NFS2015CameraSteeringSwingCm=200\n"
+            "NFS2015CameraNoiseCm=50\n"
+            "NFS2015CameraYawLagPercent=90\n"
+            "NFS2015CameraSpeedDistancePercent=100\n"
+            "NFS2015CameraLookAheadCm=200\n"
+            "NFS2015CameraDriftSwingCm=200\n"
+            "NFS2015CameraRearCm=1500\n"
+            "NFS2015CameraHeightCm=600\n"
+            "NFS2015CameraRollPercent=200\n"
+            "NFS2015CameraPitchPercent=200\n"
+            "NFS2015CameraHeightLimitPercent=200\n"
+            "nfs2015_camera=1\n"
+            "nfs2015_camera_distance_percent=150\n"
+            "nfs2015_camera_height_drop_cm=200\n"
+            "nfs2015_camera_steering_swing_cm=200\n"
+            "nfs2015_camera_noise_cm=50\n"
+            "nfs2015_camera_yaw_lag_percent=90\n"
+            "nfs2015_camera_speed_distance_percent=100\n"
+            "nfs2015_camera_look_ahead_cm=200\n"
+            "nfs2015_camera_drift_swing_cm=200\n"
+            "nfs2015_camera_rear_cm=1500\n"
+            "nfs2015_camera_height_cm=600\n"
+            "nfs2015_camera_roll_percent=200\n"
+            "nfs2015_camera_pitch_percent=200\n"
+            "nfs2015_camera_height_limit_percent=200\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        (void)migrated;
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        std::ifstream backup_stream(backup, std::ios::binary);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        (void)reloaded;
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        constexpr std::array<const char*, 28> retired_names{
+            "NFS2015Camera=",
+            "NFS2015CameraDistancePercent=",
+            "NFS2015CameraHeightDropCm=",
+            "NFS2015CameraSteeringSwingCm=",
+            "NFS2015CameraNoiseCm=",
+            "NFS2015CameraYawLagPercent=",
+            "NFS2015CameraSpeedDistancePercent=",
+            "NFS2015CameraLookAheadCm=",
+            "NFS2015CameraDriftSwingCm=",
+            "NFS2015CameraRearCm=",
+            "NFS2015CameraHeightCm=",
+            "NFS2015CameraRollPercent=",
+            "NFS2015CameraPitchPercent=",
+            "NFS2015CameraHeightLimitPercent=",
+            "nfs2015_camera=",
+            "nfs2015_camera_distance_percent=",
+            "nfs2015_camera_height_drop_cm=",
+            "nfs2015_camera_steering_swing_cm=",
+            "nfs2015_camera_noise_cm=",
+            "nfs2015_camera_yaw_lag_percent=",
+            "nfs2015_camera_speed_distance_percent=",
+            "nfs2015_camera_look_ahead_cm=",
+            "nfs2015_camera_drift_swing_cm=",
+            "nfs2015_camera_rear_cm=",
+            "nfs2015_camera_height_cm=",
+            "nfs2015_camera_roll_percent=",
+            "nfs2015_camera_pitch_percent=",
+            "nfs2015_camera_height_limit_percent=",
+        };
+        bool retired_names_removed = true;
+        for (const char* retired_name : retired_names) {
+            retired_names_removed &=
+                migrated_text.find(retired_name) == std::string::npos;
+        }
+        if (!Expect(
+                report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    retired_names_removed &&
+                    backup_text == source_text &&
+                    reloaded_text == migrated_text,
+                "current retired NFS2015 settings should be ignored "
                 "and removed by one backed-up migration")) {
             return EXIT_FAILURE;
         }
@@ -2443,14 +4204,14 @@ int main(int argc, char* argv[]) {
                     reload_report.source_version == kConfigVersion &&
                     reload_report.persistence ==
                         ConfigPersistenceStatus::Unchanged &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("\nMotionBlur=0\n") !=
                         std::string::npos &&
                     migrated_text.find("override_motion_blur=") ==
                         std::string::npos &&
                     backup_text == source_text,
-                "v38 MotionBlur should migrate once to the canonical v44 "
+                "v38 MotionBlur should migrate once to the current v48 "
                 "graphics setting with an exact backup")) {
             return EXIT_FAILURE;
         }
@@ -2466,7 +4227,7 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         RemoveIfExists(backup);
         const std::string source_text =
-            "[SPatch]\nConfigVersion=44\n"
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
             "[Graphics]\nMotionBlur=" +
             std::to_string(value) + "\n";
         {
@@ -2494,12 +4255,13 @@ int main(int argc, char* argv[]) {
 
     for (const int value : std::array{0, 1}) {
         const auto path = GetTestTempRoot() /
-                          (L"spatch-v44-debug-crash-dump-parse-" +
+                          (L"spatch-v48-debug-crash-dump-parse-" +
                            std::to_wstring(value) + L".ini");
         RemoveIfExists(path);
         const std::string source_text =
-            "[SPatch]\nConfigVersion=44\n[Debug]\nWriteCrashDumps=" +
-            std::to_string(value) + "\n";
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\n[Debug]\nWriteCrashDumps=" + std::to_string(value) + "\n";
         {
             std::ofstream stream(path, std::ios::binary | std::ios::trunc);
             stream << source_text;
@@ -2529,7 +4291,7 @@ int main(int argc, char* argv[]) {
 
     {
         const auto path =
-            MakeTempIniPath(L"spatch-v42-to-v44-schema-migration-test.ini");
+            MakeTempIniPath(L"spatch-v42-to-v48-schema-migration-test.ini");
         const auto backup = ConfigBackupPath(path);
         RemoveIfExists(path);
         RemoveIfExists(backup);
@@ -2574,17 +4336,18 @@ int main(int argc, char* argv[]) {
                     reload_report.persistence ==
                         ConfigPersistenceStatus::Unchanged &&
                     backup_text == source_text &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("GTAIVCarCamera=0") !=
                         std::string::npos &&
                     migrated_text.find("GTAIVBikeCamera=0") !=
                         std::string::npos &&
                     migrated_text.ends_with(
-                        "; Write a small diagnostic dump if the game crashes.\n"
+                        "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
                         "WriteCrashDumps=1") &&
                     !HasInGameConfigWorkResidue(path),
-                "v42 should migrate once to v44, retain public choices, add "
+                "v42 should migrate once to v48, retain public choices, add "
                 "both disabled GTA IV vehicle-camera defaults, preserve the "
                 "literal crash-dump EOF, and keep an exact external backup")) {
             return EXIT_FAILURE;
@@ -2600,9 +4363,9 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         RemoveIfExists(backup);
         const std::string source_text =
-            "[SPatch]\n"
-            "ConfigVersion=44\n"
-            "WriteCrashDumps=0\n"
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\nWriteCrashDumps=0\n"
             "write_minidumps=0\n"
             "[Debug]\n"
             "WriteCrashDumps=1\n"
@@ -2625,7 +4388,8 @@ int main(int argc, char* argv[]) {
                     report.source_version == kConfigVersion &&
                     report.persistence == ConfigPersistenceStatus::Migrated &&
                     migrated_text.ends_with(
-                        "; Write a small diagnostic dump if the game crashes.\n"
+                        "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
                         "WriteCrashDumps=1") &&
                     migrated_text.find("write_minidumps=") ==
                         std::string::npos &&
@@ -2669,7 +4433,7 @@ int main(int argc, char* argv[]) {
         if (!Expect(
                 migrated.write_minidumps == (value != 0) &&
                     reloaded.write_minidumps == (value != 0) &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("WriteCrashDumps=" +
                                        std::to_string(value)) !=
@@ -2681,7 +4445,8 @@ int main(int argc, char* argv[]) {
                     !std::filesystem::exists(
                         InGameLegacyConfigBackupPath(path)) &&
                     migrated_text.ends_with(
-                        "; Write a small diagnostic dump if the game crashes.\n"
+                        "; Write a small file if the game crashes, so the crash can be\n"
+"; looked at later. Leave this on.\n"
                         "WriteCrashDumps=" + std::to_string(value)),
                 "WriteCrashDumps 0/1 migration should preserve the selection, "
                 "back up the source externally, and reload byte-identically")) {
@@ -2697,7 +4462,7 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         const std::string source_text =
             "[SPatch]\n"
-             "ConfigVersion=44\n"
+             "ConfigVersion=" + std::to_string(kConfigVersion) + "\n"
             "[Advanced]\n"
             "hook_task_dispatch=1\n"
             "[AntiAliasing]\n"
@@ -2764,7 +4529,8 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(legacy_in_game);
         RemoveIfExists(relocated_legacy);
         const std::string source_text =
-            "[SPatch]\r\nConfigVersion=44\r\nEnabled=0\r\n";
+            std::string("[SPatch]\r\nConfigVersion=") +
+            std::to_string(kConfigVersion) + "\r\nEnabled=0\r\n";
         constexpr char legacy_backup_bytes[] =
             "legacy in-game backup bytes\r\n\0tail";
         const std::string legacy_backup_text(
@@ -2802,7 +4568,7 @@ int main(int argc, char* argv[]) {
                     reload_report.persistence ==
                         ConfigPersistenceStatus::Unchanged &&
                     ConfigBackupPath(path) == backup &&
-                    backup.filename() == L"SPatch-pre-v44.ini" &&
+                    backup.filename() == L"SPatch-pre-v81.ini" &&
                     relocated_legacy.filename() ==
                         L"SPatch-legacy-previous.ini" &&
                     !backup_relative.empty() &&
@@ -2814,7 +4580,7 @@ int main(int argc, char* argv[]) {
                     relocated_text == legacy_backup_text &&
                     !std::filesystem::exists(legacy_in_game) &&
                     !HasInGameConfigWorkResidue(path),
-                "a current v44 config should relocate a legacy in-game backup "
+                "a current v48 config should relocate a legacy in-game backup "
                 "byte-identically under isolated LocalAppData, preserve the "
                 "current source externally, and leave no game-root work file")) {
             return EXIT_FAILURE;
@@ -2920,7 +4686,7 @@ int main(int argc, char* argv[]) {
                     migrated.fix_first_run_resolution &&
                     migrated.fix_scaleform_qpc_clock &&
                     migrated.fix_contact_list_overflow &&
-                    migrated_text.find("ConfigVersion=44") != std::string::npos &&
+                    migrated_text.find("ConfigVersion=81") != std::string::npos &&
                     migrated_text.find("FixVRAMReporting=0") != std::string::npos &&
                     migrated_text.find("FixResourceLoading=0") != std::string::npos &&
                     migrated_text.find("FixContactListOverflow=1") !=
@@ -2964,7 +4730,7 @@ int main(int argc, char* argv[]) {
             (std::istreambuf_iterator<char>(migrated_stream)), {});
         if (!Expect(
                 migrated.override_shadow_filter == 0 &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("[Shadows]") != std::string::npos &&
                     migrated_text.find("OriginalShadowFilter=0") !=
@@ -2994,10 +4760,9 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         RemoveIfExists(backup);
         const std::string source_text =
-            "[SPatch]\n"
-            "ConfigVersion=44\n"
-            "Enabled=0\n"
-            "ShadowFiltering=PCSS\n"
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\nEnabled=0\nShadowFiltering=PCSS\n"
             "shadow_filtering=PCSS\n"
             "PCSS=1\n"
             "PCSSQuality=4\n"
@@ -3050,7 +4815,7 @@ int main(int argc, char* argv[]) {
                     migrated_text.find("pcss_light_size_percent=") ==
                         std::string::npos &&
                     backup_text == source_text,
-                "current v44 retired PCSS forms should migrate once with an "
+                "current v48 retired PCSS forms should migrate once with an "
                 "exact backup")) {
             return EXIT_FAILURE;
         }
@@ -3102,7 +4867,7 @@ int main(int argc, char* argv[]) {
                         !migrated.disable_camera_smoothing &&
                         migrated.controller_left_stick_deadzone == -1 &&
                         migrated.controller_right_stick_deadzone == 95 &&
-                        migrated_text.find("ConfigVersion=44") !=
+                        migrated_text.find("ConfigVersion=81") !=
                             std::string::npos &&
                         migrated_text.find("[Input]") != std::string::npos &&
                         migrated_text.find("ForceRawMouseInput=0") !=
@@ -3159,6 +4924,245 @@ int main(int argc, char* argv[]) {
                             DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT),
                     "SMAA should skip probes but process every real present")) {
             return EXIT_FAILURE;
+        }
+
+        // Edge-detection threshold override (world-icon/mission-marker
+        // flicker report): 0 and out-of-range values follow the canonical
+        // preset threshold; in-range values compile in as SMAA_THRESHOLD.
+        if (!Expect(!spatch::smaa::SmaaHasThresholdOverride(0.0f) &&
+                        !spatch::smaa::SmaaHasThresholdOverride(-0.1f) &&
+                        !spatch::smaa::SmaaHasThresholdOverride(0.6f) &&
+                        !spatch::smaa::SmaaHasThresholdOverride(
+                            std::numeric_limits<float>::quiet_NaN()) &&
+                        !spatch::smaa::SmaaHasThresholdOverride(
+                            std::numeric_limits<float>::infinity()) &&
+                        spatch::smaa::SmaaHasThresholdOverride(0.02f) &&
+                        spatch::smaa::SmaaHasThresholdOverride(0.15f) &&
+                        spatch::smaa::SmaaHasThresholdOverride(0.5f),
+                    "the SMAA threshold override should accept only sane "
+                    "positive values")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(
+                spatch::smaa::SmaaThresholdDefine(0.15f) ==
+                    "#ifdef SMAA_THRESHOLD\n"
+                    "#undef SMAA_THRESHOLD\n"
+                    "#endif\n"
+                    "#define SMAA_THRESHOLD 0.150000\n",
+                "the SMAA threshold define must undef the preset value first: "
+                "a redefinition is a warning and warnings are compile "
+                "errors")) {
+            return EXIT_FAILURE;
+        }
+
+        // Assembly-order regression (adversarial review 2026-09-12): the
+        // threshold override must be the LAST definition of SMAA_THRESHOLD.
+        // The preset block inside the chunks defines it unconditionally, so
+        // an override injected before the chunks is a redefinition (X3129
+        // under warnings-as-errors) and would also be clobbered.
+        const std::string assembled_override =
+            spatch::smaa::AssembleSmaaShaderSource(
+                "#define SMAA_PRESET_ULTRA 1\n", true, 0.2f);
+        const auto preset_threshold_pos =
+            assembled_override.find("#define SMAA_THRESHOLD 0.05");
+        const auto undef_pos = assembled_override.find("#undef SMAA_THRESHOLD");
+        const auto override_pos =
+            assembled_override.find("#define SMAA_THRESHOLD 0.200000");
+        const auto last_define_pos =
+            assembled_override.rfind("#define SMAA_THRESHOLD");
+        if (!Expect(
+                preset_threshold_pos != std::string::npos &&
+                    undef_pos != std::string::npos &&
+                    override_pos != std::string::npos &&
+                    preset_threshold_pos < undef_pos &&
+                    undef_pos < override_pos &&
+                    last_define_pos == override_pos &&
+                    assembled_override.find("#define SMAA_THRESHOLD",
+                                            override_pos + 1) ==
+                        std::string::npos,
+                "the threshold override must follow and replace the preset "
+                "SMAA_THRESHOLD as its final definition")) {
+            return EXIT_FAILURE;
+        }
+        const std::string assembled_canonical =
+            spatch::smaa::AssembleSmaaShaderSource(
+                "#define SMAA_PRESET_ULTRA 1\n", false, 0.0f);
+        if (!Expect(
+                assembled_canonical.find("#undef SMAA_THRESHOLD") ==
+                    std::string::npos &&
+                    assembled_canonical.find("#define SMAA_THRESHOLD 0.05") !=
+                        std::string::npos,
+                "without an override the canonical preset threshold must "
+                "survive untouched")) {
+            return EXIT_FAILURE;
+        }
+
+        {
+            const auto path = MakeTempIniPath(L"spatch-smaa-threshold-test.ini");
+            RemoveIfExists(path);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAA=1\nSMAAPreset=3\n"
+                "SMAAEdgeThreshold=0.2\n";
+            {
+                std::ofstream stream(path,
+                                     std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+            const Config parsed = LoadConfig(path);
+            if (!Expect(parsed.smaa_edge_threshold == 0.2f,
+                        "SMAAEdgeThreshold should parse the documented "
+                        "sensitivity override")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        {
+            const auto path =
+                MakeTempIniPath(L"spatch-smaa-threshold-invalid-test.ini");
+            RemoveIfExists(path);
+            const std::string source_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAAEdgeThreshold=0.9\n";
+            {
+                std::ofstream stream(path,
+                                     std::ios::binary | std::ios::trunc);
+                stream << source_text;
+            }
+            const Config parsed = LoadConfig(path);
+            if (!Expect(parsed.smaa_edge_threshold == 0.0f,
+                        "an out-of-range SMAAEdgeThreshold should fall back "
+                        "to the preset threshold")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        // Stock-AA suppression is derived, not user-facing: a live SMAA
+        // replacement always replaces the game's FXAA (stacking was tried
+        // for the world-icon flicker and re-broke the icons), and disabling
+        // SMAA always restores the stock path. Stale DisableStockAA /
+        // FXAAAssist keys in an existing INI must simply be ignored.
+        {
+            const auto path = MakeTempIniPath(L"spatch-smaa-stack-test.ini");
+            RemoveIfExists(path);
+            const std::string stack_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAA=1\nDisableStockAA=0\nFXAAAssist=1\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << stack_text;
+            }
+            const Config stacked = LoadConfig(path);
+            if (!Expect(stacked.hook_smaa_present && stacked.smaa_enable &&
+                            stacked.smaa_disable_stock_aa,
+                        "stale DisableStockAA/FXAAAssist keys must be ignored: "
+                        "a live SMAA replacement always suppresses the game's "
+                        "FXAA and no FXAA option exists anymore")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        {
+            const auto path = MakeTempIniPath(L"spatch-smaa-stack-default.ini");
+            RemoveIfExists(path);
+            const std::string default_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAA=1\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << default_text;
+            }
+            const Config replaced = LoadConfig(path);
+            if (!Expect(replaced.hook_smaa_present &&
+                            replaced.smaa_disable_stock_aa,
+                        "SMAA=1 should always replace the game's FXAA")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        {
+            const auto path =
+                MakeTempIniPath(L"spatch-smaa-stack-orphan-test.ini");
+            RemoveIfExists(path);
+            const std::string orphan_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAA=0\nDisableStockAA=0\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << orphan_text;
+            }
+            const Config orphan = LoadConfig(path);
+            if (!Expect(!orphan.hook_smaa_present &&
+                            !orphan.smaa_disable_stock_aa,
+                        "disabling SMAA must always restore the stock "
+                        "anti-aliasing path")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        // Icon stabilizer (non-FXAA flicker fix): the key parses, defaults
+        // on, and the template documents it.
+        {
+            const auto path =
+                MakeTempIniPath(L"spatch-icon-stabilizer-parse-test.ini");
+            RemoveIfExists(path);
+            const std::string parse_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAA=1\nIconStabilizer=1\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << parse_text;
+            }
+            const Config parsed = LoadConfig(path);
+            if (!Expect(parsed.smaa_enable && parsed.icon_stabilizer,
+                        "IconStabilizer=1 should enable the contrast-gated "
+                        "post-SMAA stabilizer without any FXAA pass")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        {
+            const auto path =
+                MakeTempIniPath(L"spatch-icon-stabilizer-default-test.ini");
+            RemoveIfExists(path);
+            const std::string default_text =
+                "[SPatch]\nConfigVersion=62\n"
+                "[AntiAliasing]\nSMAA=1\n";
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << default_text;
+            }
+            const Config replaced = LoadConfig(path);
+            if (!Expect(replaced.hook_smaa_present &&
+                            replaced.icon_stabilizer,
+                        "IconStabilizer must default to on so the shipped "
+                        "configuration enables the stabilizer")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+        {
+            const auto path = MakeTempIniPath(L"spatch-smaa-threshold-template.ini");
+            RemoveIfExists(path);
+            (void)LoadConfig(path);
+            std::ifstream written(path, std::ios::binary);
+            const std::string ini_text((std::istreambuf_iterator<char>(written)),
+                                       std::istreambuf_iterator<char>());
+            if (!Expect(ini_text.find("SMAAEdgeThreshold=0") !=
+                            std::string::npos &&
+                        ini_text.find("If small bright icons or mission\n; markers flicker") !=
+                            std::string::npos &&
+                        ini_text.find("IconStabilizer=1") !=
+                            std::string::npos &&
+                        ini_text.find("FXAAAssist") == std::string::npos &&
+                        ini_text.find("DisableStockAA") == std::string::npos,
+                    "the shipped template should document the SMAA "
+                    "edge-detection threshold override and the icon "
+                    "stabilizer, and must not carry the removed "
+                    "FXAAAssist/DisableStockAA keys")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
         }
         if (!Expect(
                 spatch::smaa::ShouldRestoreSmaaSource(
@@ -3565,6 +5569,8 @@ int main(int argc, char* argv[]) {
             0xE8, 0x3F, 0x69, 0xA3, 0x00};
         constexpr std::array<std::uint8_t, 5> latest_wetness_copy_call{
             0xE8, 0xAF, 0x67, 0xA3, 0x00};
+        constexpr std::array<std::uint8_t, 6> wetness_copy_size_prefix{
+            0x41, 0xB8, 0x40, 0x00, 0x00, 0x00};
         constexpr std::array<std::uint8_t, 5> legacy_loaded_chunk_error_call{
             0xE8, 0x63, 0x6C, 0xE8, 0xFF};
         constexpr std::array<std::uint8_t, 5> latest_loaded_chunk_error_call{
@@ -3680,6 +5686,8 @@ int main(int argc, char* argv[]) {
         config.fix_corrupt_save_handling = false;
         config.fix_thread_creation_failure = false;
         config.fix_contact_list_overflow = false;
+        config.fix_qfile_ready_sleep_yield = false;
+        config.fix_combat_list_selection = false;
         config.controller_left_stick_deadzone = 0;
         config.controller_right_stick_deadzone = 12;
 
@@ -3867,6 +5875,8 @@ int main(int argc, char* argv[]) {
                 image_bytes + layout.vram_validation_function_rva;
             auto* const wetness_copy_call_site =
                 image_bytes + layout.wetness_copy_call_rva;
+            auto* const wetness_copy_size_site =
+                wetness_copy_call_site - wetness_copy_size_prefix.size();
             auto* const loaded_chunk_error_call_site =
                 image_bytes + layout.loaded_chunk_error_call_rva;
             auto* const loaded_chunk_file_error_call_site =
@@ -3923,6 +5933,14 @@ int main(int argc, char* argv[]) {
             const auto& stock_wetness_copy_call =
                 layout.latest_steam ? latest_wetness_copy_call
                                     : legacy_wetness_copy_call;
+            const auto wetness_copy_window_is_stock = [&]() {
+                return std::memcmp(wetness_copy_size_site,
+                                   wetness_copy_size_prefix.data(),
+                                   wetness_copy_size_prefix.size()) == 0 &&
+                       std::memcmp(wetness_copy_call_site,
+                                   stock_wetness_copy_call.data(),
+                                   stock_wetness_copy_call.size()) == 0;
+            };
             const auto& stock_loaded_chunk_error_call =
                 layout.latest_steam ? latest_loaded_chunk_error_call
                                     : legacy_loaded_chunk_error_call;
@@ -3982,6 +6000,8 @@ int main(int argc, char* argv[]) {
             std::memcpy(vram_validation_call_site,
                         stock_vram_validation_call.data(),
                         stock_vram_validation_call.size());
+            std::memcpy(wetness_copy_size_site, wetness_copy_size_prefix.data(),
+                        wetness_copy_size_prefix.size());
             std::memcpy(wetness_copy_call_site, stock_wetness_copy_call.data(),
                         stock_wetness_copy_call.size());
             std::memcpy(loaded_chunk_error_call_site,
@@ -4613,65 +6633,6 @@ int main(int argc, char* argv[]) {
                     VirtualFree(wrappers, 0, MEM_RELEASE);
                 }
             }
-            bool character_surface_relay_published = false;
-            bool character_surface_wetness_bridged = false;
-            std::uintptr_t character_surface_relay_address = 0;
-            if (initialized && wetness_copy_call_site[0] == 0xE8 &&
-                std::memcmp(wetness_copy_call_site,
-                            stock_wetness_copy_call.data(),
-                            stock_wetness_copy_call.size()) != 0) {
-                std::int32_t displacement = 0;
-                std::memcpy(&displacement, wetness_copy_call_site + 1,
-                            sizeof(displacement));
-                character_surface_relay_address =
-                    reinterpret_cast<std::uintptr_t>(wetness_copy_call_site) +
-                    5 + static_cast<std::intptr_t>(displacement);
-                MEMORY_BASIC_INFORMATION relay_region{};
-                constexpr std::array<std::uint8_t, 3> relay_prefix{0x0F, 0x10,
-                                                                   0x02};
-                character_surface_relay_published =
-                    VirtualQuery(reinterpret_cast<const void*>(
-                                     character_surface_relay_address),
-                                 &relay_region, sizeof(relay_region)) ==
-                        sizeof(relay_region) &&
-                    relay_region.State == MEM_COMMIT &&
-                    relay_region.Protect == PAGE_EXECUTE_READ &&
-                    std::memcmp(reinterpret_cast<const void*>(
-                                    character_surface_relay_address),
-                                relay_prefix.data(), relay_prefix.size()) == 0;
-            }
-            if (character_surface_relay_published) {
-                alignas(16) std::array<std::uint8_t, 0x40> source{};
-                alignas(16) std::array<std::uint8_t, 0x40> destination{};
-                for (std::size_t index = 0; index < source.size(); ++index) {
-                    source[index] = static_cast<std::uint8_t>(index * 3u + 1u);
-                }
-                constexpr std::uint32_t live_wetness = 0x3F400000u;
-                constexpr std::uint32_t live_sweat = 0x3F000000u;
-                constexpr std::uint32_t unrelated_wetness_slot = 0x3F800000u;
-                constexpr std::uint32_t unrelated_sweat_slot = 0x3E800000u;
-                std::memcpy(source.data() + 0x24, &live_wetness,
-                            sizeof(live_wetness));
-                std::memcpy(source.data() + 0x28, &live_sweat,
-                            sizeof(live_sweat));
-                std::memcpy(source.data() + 0x38, &unrelated_wetness_slot,
-                            sizeof(unrelated_wetness_slot));
-                std::memcpy(source.data() + 0x3C, &unrelated_sweat_slot,
-                            sizeof(unrelated_sweat_slot));
-
-                using CharacterSurfaceCopyFn =
-                    void* (*)(void*, const void*, std::uint32_t);
-                const auto copy = reinterpret_cast<CharacterSurfaceCopyFn>(
-                    character_surface_relay_address);
-                void* const result =
-                    copy(destination.data(), source.data(), 0x40);
-                auto expected_destination = source;
-                std::memcpy(expected_destination.data() + 0x38, &live_wetness,
-                            sizeof(live_wetness));
-                character_surface_wetness_bridged =
-                    result == destination.data() &&
-                    destination == expected_destination;
-            }
             bool vram_capacity_relay_published = false;
             bool vram_capacity_full_width = false;
             std::uintptr_t vram_capacity_relay_address = 0;
@@ -4890,9 +6851,8 @@ int main(int argc, char* argv[]) {
                 std::memcmp(mouse_camera_site, expected_mouse_camera.data(),
                             expected_mouse_camera.size()) == 0 &&
                 resource_failure_recovery_correct &&
-                character_surface_relay_published &&
-                character_surface_wetness_bridged &&
-                 vram_capacity_relay_published && vram_capacity_full_width &&
+                wetness_copy_window_is_stock() &&
+                vram_capacity_relay_published && vram_capacity_full_width &&
                  vram_relay_published && vram_lock_balanced;
             Config reconfigured = config;
             reconfigured.controller_left_stick_deadzone = 20;
@@ -4958,9 +6918,7 @@ int main(int argc, char* argv[]) {
                 std::memcmp(vram_validation_call_site,
                             stock_vram_validation_call.data(),
                             stock_vram_validation_call.size()) == 0 &&
-                std::memcmp(wetness_copy_call_site,
-                            stock_wetness_copy_call.data(),
-                            stock_wetness_copy_call.size()) == 0 &&
+                wetness_copy_window_is_stock() &&
                 std::memcmp(loaded_chunk_error_call_site,
                             stock_loaded_chunk_error_call.data(),
                             stock_loaded_chunk_error_call.size()) == 0 &&
@@ -5002,89 +6960,29 @@ int main(int argc, char* argv[]) {
                 std::memcmp(mouse_camera_site, mouse_camera_signature.data(),
                             mouse_camera_signature.size()) == 0;
 
-            const auto exercise_character_surface_mode =
-                [&](bool bridge_wetness, bool sweat_enabled) {
+            const auto exercise_character_effect_mode =
+                [&](bool wetness_enabled, bool sweat_enabled) {
                     Config mode_config = config;
-                    mode_config.restore_character_wetness = bridge_wetness;
+                    mode_config.restore_character_wetness = wetness_enabled;
                     mode_config.restore_character_sweat = sweat_enabled;
                     const bool mode_initialized =
                         engine_fixes::InitializeStaticPatches(
                             mode_config,
                             reinterpret_cast<std::uintptr_t>(image),
                             layout.latest_steam, false, {});
-
-                    bool mode_correct =
-                        mode_initialized && !bridge_wetness &&
-                        std::memcmp(wetness_copy_call_site,
-                                    stock_wetness_copy_call.data(),
-                                    stock_wetness_copy_call.size()) == 0;
-                    if (mode_initialized && bridge_wetness &&
-                        wetness_copy_call_site[0] == 0xE8 &&
-                        std::memcmp(wetness_copy_call_site,
-                                    stock_wetness_copy_call.data(),
-                                    stock_wetness_copy_call.size()) != 0) {
-                        std::int32_t displacement = 0;
-                        std::memcpy(&displacement, wetness_copy_call_site + 1,
-                                    sizeof(displacement));
-                        const std::uintptr_t relay_address =
-                            reinterpret_cast<std::uintptr_t>(
-                                wetness_copy_call_site) +
-                            5 + static_cast<std::intptr_t>(displacement);
-
-                        alignas(16) std::array<std::uint8_t, 0x40> source{};
-                        alignas(16) std::array<std::uint8_t, 0x40>
-                            destination{};
-                        for (std::size_t index = 0; index < source.size();
-                             ++index) {
-                            source[index] =
-                                static_cast<std::uint8_t>(index * 5u + 3u);
-                        }
-                        constexpr std::uint32_t live_wetness = 0x3F400000u;
-                        constexpr std::uint32_t live_sweat = 0x3F000000u;
-                        constexpr std::uint32_t unrelated_wetness_slot =
-                            0x3F800000u;
-                        constexpr std::uint32_t unrelated_sweat_slot =
-                            0x3E800000u;
-                        std::memcpy(source.data() + 0x24, &live_wetness,
-                                    sizeof(live_wetness));
-                        std::memcpy(source.data() + 0x28, &live_sweat,
-                                    sizeof(live_sweat));
-                        std::memcpy(source.data() + 0x38,
-                                    &unrelated_wetness_slot,
-                                    sizeof(unrelated_wetness_slot));
-                        std::memcpy(source.data() + 0x3C, &unrelated_sweat_slot,
-                                    sizeof(unrelated_sweat_slot));
-
-                        using CharacterSurfaceCopyFn =
-                            void* (*)(void*, const void*, std::uint32_t);
-                        const auto copy =
-                            reinterpret_cast<CharacterSurfaceCopyFn>(
-                                relay_address);
-                        void* const result =
-                            copy(destination.data(), source.data(), 0x40);
-                        auto expected = source;
-                        if (bridge_wetness) {
-                            std::memcpy(expected.data() + 0x38, &live_wetness,
-                                        sizeof(live_wetness));
-                        }
-                        mode_correct = result == destination.data() &&
-                                       destination == expected;
-                    }
-
+                    const bool stock_copy_preserved =
+                        wetness_copy_window_is_stock();
                     const bool mode_shutdown =
                         engine_fixes::ShutdownStaticPatches();
-                    const bool call_restored =
-                        std::memcmp(wetness_copy_call_site,
-                                    stock_wetness_copy_call.data(),
-                                    stock_wetness_copy_call.size()) == 0;
-                    return mode_initialized && mode_correct && mode_shutdown &&
-                           call_restored;
+                    const bool call_restored = wetness_copy_window_is_stock();
+                    return mode_initialized && stock_copy_preserved &&
+                           mode_shutdown && call_restored;
                 };
-            const bool wetness_only_bridge =
-                restored && exercise_character_surface_mode(true, false);
+            const bool wetness_only_preserves_stock_copy =
+                restored && exercise_character_effect_mode(true, false);
             const bool sweat_only_preserves_stock_copy =
-                wetness_only_bridge &&
-                exercise_character_surface_mode(false, true);
+                wetness_only_preserves_stock_copy &&
+                exercise_character_effect_mode(false, true);
 
             MEMORY_BASIC_INFORMATION sampler_builder_region{};
             MEMORY_BASIC_INFORMATION resolution_region{};
@@ -5243,12 +7141,13 @@ int main(int argc, char* argv[]) {
 
             if (!Expect(
                     corrected && reconfigured_in_place && restored &&
-                        wetness_only_bridge &&
+                        wetness_only_preserves_stock_copy &&
                         sweat_only_preserves_stock_copy && protection_restored &&
                         prevalidated_builder_path,
                     "core corrections should reconfigure numeric patch values, "
-                    "promote only the verified trilinear sampler branch, bridge "
-                    "only wetness, preserve the sweat material slot, accept only "
+                    "promote only the verified trilinear sampler branch, keep "
+                    "the stock character-surface copy for wetness and sweat, "
+                    "accept only "
                     "an explicitly prevalidated detour entry, and roll back on "
                     "both builds")) {
                 return EXIT_FAILURE;
@@ -5461,683 +7360,6 @@ int main(int argc, char* argv[]) {
                         after == first_overflow_counter / 10 && after >= before,
                     "QPC conversion should remain monotonic across the stock "
                     "overflow")) {
-            return EXIT_FAILURE;
-        }
-    }
-
-    {
-        using spatch::hooks::CutscenePauseState;
-        using spatch::hooks::ResolveCutsceneFrameflowDelta;
-
-        const auto no_scope = ResolveCutsceneFrameflowDelta(
-            false, CutscenePauseState{}, true, 0.0f, 1.0f / 60.0f);
-        if (!Expect(!no_scope.applied_zero_dt_fix,
-                    "frameflow zero-dt fix should not apply outside cutscene "
-                    "scope")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(
-                no_scope.forwarded_dt == 0.0f,
-                "frameflow outside cutscene scope should preserve zero dt")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto normal_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{}, true, 0.0f, 1.0f / 60.0f);
-        if (!Expect(
-                normal_fix.applied_zero_dt_fix,
-                "frameflow zero-dt fix should apply inside cutscene scope at "
-                "60 Hz")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(normal_fix.forwarded_dt > 0.015f &&
-                        normal_fix.forwarded_dt < 0.019f,
-                    "frameflow zero-dt fix should forward the cutscene input "
-                    "delta")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(!normal_fix.applied_while_game_paused,
-                    "normal cutscene zero-dt fix should not mark paused "
-                    "override")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(!normal_fix.applied_while_simtime_paused,
-                    "normal cutscene zero-dt fix should not mark simtime pause "
-                    "override")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto ui_paused_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{true, false}, true, 0.0f, 1.0f / 60.0f);
-        if (!Expect(
-                !ui_paused_fix.applied_zero_dt_fix,
-                "cutscene zero-dt fix should not apply while the UI pause flag "
-                "is set")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(ui_paused_fix.forwarded_dt == 0.0f,
-                    "UI-paused cutscene frameflow should preserve zero dt")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(!ui_paused_fix.applied_while_game_paused,
-                    "UI-paused cutscene zero-dt path should not mark a pause "
-                    "override")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(!ui_paused_fix.applied_while_simtime_paused,
-                    "UI-paused cutscene zero-dt path should not mark a simtime "
-                    "pause override")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto simtime_paused_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{false, true}, true, 0.0f, 1.0f / 60.0f);
-        if (!Expect(simtime_paused_fix.applied_zero_dt_fix,
-                    "cutscene zero-dt fix should still apply when only simtime "
-                    "pause is set")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(
-                simtime_paused_fix.forwarded_dt > 0.015f &&
-                    simtime_paused_fix.forwarded_dt < 0.019f,
-                "simtime-paused cutscene frameflow should forward the cutscene "
-                "input delta")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(!simtime_paused_fix.applied_while_game_paused,
-                    "simtime-paused cutscene zero-dt path should not mark a UI "
-                    "pause override")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(
-                simtime_paused_fix.applied_while_simtime_paused,
-                "simtime-paused cutscene zero-dt path should mark the simtime "
-                "pause override")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto tiny_transition_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{}, true, 1.0f / 600.0f, 1.0f / 60.0f);
-        if (!Expect(
-                tiny_transition_fix.applied_zero_dt_fix,
-                "cutscene zero-dt fix should also normalize tiny transition "
-                "deltas")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(
-                tiny_transition_fix.forwarded_dt > 0.015f &&
-                    tiny_transition_fix.forwarded_dt < 0.019f,
-                "tiny cutscene transition deltas should forward the cutscene "
-                "input delta")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto high_refresh_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{false, false}, true, 0, 0.0f,
-            1.0f / 144.0f);
-        if (!Expect(
-                high_refresh_fix.applied_zero_dt_fix &&
-                    high_refresh_fix.forwarded_dt > 0.006f &&
-                    high_refresh_fix.forwarded_dt < 0.008f,
-                "cutscene zero-dt fix should follow a 144 Hz live cadence")) {
-            return EXIT_FAILURE;
-        }
-
-        for (int fps = spatch::kCutsceneFpsMin; fps <= spatch::kCutsceneFpsMax;
-             ++fps) {
-            const float input_dt = 1.0f / static_cast<float>(fps);
-            const auto arbitrary_rate = ResolveCutsceneFrameflowDelta(
-                true, CutscenePauseState{}, true, fps, 0.0f, input_dt);
-            if (!Expect(arbitrary_rate.applied_zero_dt_fix &&
-                            std::fabs(arbitrary_rate.forwarded_dt - input_dt) <
-                                0.00001f &&
-                            !spatch::hooks::IsConfiguredLegacyRateFallback(
-                                input_dt, fps),
-                        "zero-dt correction should support every integer "
-                        "target from 15 "
-                        "to 1000")) {
-                return EXIT_FAILURE;
-            }
-        }
-
-        if (!Expect(!spatch::hooks::IsConfiguredLegacyRateFallback(1.0f / 30.0f,
-                                                                   15) &&
-                        !spatch::hooks::IsConfiguredLegacyRateFallback(
-                            1.0f / 60.0f, 15) &&
-                        !spatch::hooks::IsConfiguredLegacyRateFallback(
-                            1.0f / 30.0f, 30) &&
-                        !spatch::hooks::IsConfiguredLegacyRateFallback(
-                            1.0f / 60.0f, 30) &&
-                        !spatch::hooks::IsConfiguredLegacyRateFallback(
-                            1.0f / 60.0f, 45) &&
-                        !spatch::hooks::IsConfiguredLegacyRateFallback(
-                            1.0f / 60.0f, 60),
-                    "canonical rates equal to or faster than a requested "
-                    "target are "
-                    "not fallbacks")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto configured_120_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{}, true, 120, 0.0f, 0.0f);
-        if (!Expect(configured_120_fix.applied_zero_dt_fix &&
-                        configured_120_fix.forwarded_dt > 0.0082f &&
-                        configured_120_fix.forwarded_dt < 0.0085f,
-                    "configured 120 Hz should synthesize a missing tick")) {
-            return EXIT_FAILURE;
-        }
-
-        const float remembered_144 =
-            spatch::hooks::ResolveTrackedCutsceneBaseDelta(
-                0.0f, 1.0f / 144.0f, spatch::kCutsceneFpsAuto);
-        const auto auto_both_zero_fix = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{}, true, 0, 0.0f, remembered_144);
-        if (!Expect(
-                auto_both_zero_fix.applied_zero_dt_fix &&
-                    std::fabs(auto_both_zero_fix.forwarded_dt -
-                              (1.0f / 144.0f)) < 0.00001f,
-                "auto mode should use the same cutscene's last sane cadence "
-                "when both inputs are zero")) {
-            return EXIT_FAILURE;
-        }
-
-        const float remembered_during_30_fallback =
-            spatch::hooks::ResolveTrackedCutsceneBaseDelta(
-                1.0f / 30.0f, 1.0f / 144.0f, spatch::kCutsceneFpsAuto);
-        if (!Expect(
-                std::fabs(remembered_during_30_fallback - (1.0f / 144.0f)) <
-                    0.00001f,
-                "auto mode should not learn a one-frame 30 Hz fallback as its "
-                "new cadence")) {
-            return EXIT_FAILURE;
-        }
-
-        const float configured_45_during_30_fallback =
-            spatch::hooks::ResolveTrackedCutsceneBaseDelta(1.0f / 30.0f,
-                                                           1.0f / 45.0f, 45);
-        const float configured_62_during_60_fallback =
-            spatch::hooks::ResolveTrackedCutsceneBaseDelta(1.0f / 60.0f,
-                                                           1.0f / 62.0f, 62);
-        if (!Expect(
-                std::fabs(configured_45_during_30_fallback - (1.0f / 45.0f)) <
-                        0.00001f &&
-                    std::fabs(configured_62_during_60_fallback -
-                              (1.0f / 62.0f)) < 0.00001f,
-                "configured 30/60 Hz fallbacks should retain nearby requested "
-                "cadences")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto configured_45_scene_fallback =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 1.0f, 1.0f, 1.0f + (1.0f / 30.0f),
-                configured_45_during_30_fallback, 45);
-        const auto configured_62_scene_fallback =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 1.0f, 1.0f, 1.0f + (1.0f / 60.0f),
-                configured_62_during_60_fallback, 62);
-        if (!Expect(configured_45_scene_fallback.repaired_timing &&
-                        configured_62_scene_fallback.repaired_timing,
-                    "nearby fixed targets should repair legacy fallback scene "
-                    "steps")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker new_explicit_fallback{};
-        const float seeded_explicit = spatch::hooks::TrackCutsceneBaseDelta(
-            new_explicit_fallback, 1.0f / 30.0f, 144);
-        if (!Expect(
-                std::fabs(seeded_explicit - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(new_explicit_fallback.stable_delta -
-                              (1.0f / 144.0f)) < 0.00001f &&
-                    new_explicit_fallback.fallback_candidate_count == 1,
-                "a reset explicit timeline should seed from its target, not a "
-                "30 Hz fallback")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker cadence_tracker{};
-        spatch::hooks::TrackCutsceneBaseDelta(cadence_tracker, 1.0f / 144.0f,
-                                              0);
-        const float first_30 = spatch::hooks::TrackCutsceneBaseDelta(
-            cadence_tracker, 1.0f / 30.0f, 0);
-        const float frameflow_view =
-            spatch::hooks::ResolveTrackedCutsceneBaseDelta(
-                1.0f / 30.0f, cadence_tracker.stable_delta, 0);
-        const float nis_view = spatch::hooks::ResolveTrackedCutsceneBaseDelta(
-            1.0f / 30.0f, cadence_tracker.stable_delta, 0);
-        if (!Expect(
-                cadence_tracker.fallback_candidate_count == 1 &&
-                    std::fabs(first_30 - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(frameflow_view - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(nis_view - (1.0f / 144.0f)) < 0.00001f,
-                "one owner fallback sample should remain one observation "
-                "across frameflow and NIS")) {
-            return EXIT_FAILURE;
-        }
-        const float second_30 = spatch::hooks::TrackCutsceneBaseDelta(
-            cadence_tracker, 1.0f / 30.0f, 0);
-        const float third_30 = spatch::hooks::TrackCutsceneBaseDelta(
-            cadence_tracker, 1.0f / 30.0f, 0);
-        if (!Expect(
-                std::fabs(second_30 - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(third_30 - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(cadence_tracker.stable_delta - (1.0f / 144.0f)) <
-                        0.00001f &&
-                    cadence_tracker.fallback_candidate_elapsed < 0.5f,
-                "brief 30 Hz samples should remain repaired during fallback "
-                "hysteresis")) {
-            return EXIT_FAILURE;
-        }
-        float adopted_30 = third_30;
-        for (int i = 0; i < 13; ++i) {
-            adopted_30 = spatch::hooks::TrackCutsceneBaseDelta(cadence_tracker,
-                                                               1.0f / 30.0f, 0);
-        }
-        if (!Expect(std::fabs(adopted_30 - (1.0f / 30.0f)) < 0.00001f &&
-                        std::fabs(cadence_tracker.stable_delta -
-                                  (1.0f / 30.0f)) < 0.00001f &&
-                        cadence_tracker.fallback_candidate_count == 0,
-                    "a 30 Hz cadence should be adopted only after sustained "
-                    "evidence")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker sustained_60{};
-        spatch::hooks::TrackCutsceneBaseDelta(sustained_60, 1.0f / 144.0f, 0);
-        float adopted_60 = 0.0f;
-        for (int i = 0; i < 31; ++i) {
-            adopted_60 = spatch::hooks::TrackCutsceneBaseDelta(sustained_60,
-                                                               1.0f / 60.0f, 0);
-        }
-        if (!Expect(std::fabs(adopted_60 - (1.0f / 60.0f)) < 0.00001f &&
-                        std::fabs(sustained_60.stable_delta - (1.0f / 60.0f)) <
-                            0.00001f,
-                    "a sustained 60 Hz transition should replace the former "
-                    "high-refresh cadence")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker fresh_auto_30{};
-        spatch::hooks::TrackCutsceneBaseDelta(fresh_auto_30, 1.0f / 30.0f, 0);
-        const float fresh_auto_fast = spatch::hooks::TrackCutsceneBaseDelta(
-            fresh_auto_30, 1.0f / 60.0f, 0);
-        const float fresh_auto_back = spatch::hooks::TrackCutsceneBaseDelta(
-            fresh_auto_30, 1.0f / 30.0f, 0);
-        if (!Expect(
-                std::fabs(fresh_auto_fast - (1.0f / 60.0f)) < 0.00001f &&
-                    std::fabs(fresh_auto_back - (1.0f / 30.0f)) < 0.00001f &&
-                    std::fabs(fresh_auto_30.stable_delta - (1.0f / 30.0f)) <
-                        0.00001f &&
-                    fresh_auto_30.fallback_candidate_count == 0,
-                "a fresh Auto 30 Hz cadence should survive one faster sample "
-                "and bounce back")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker fresh_auto_60{};
-        spatch::hooks::TrackCutsceneBaseDelta(fresh_auto_60, 1.0f / 60.0f, 0);
-        const float fresh_auto_144 = spatch::hooks::TrackCutsceneBaseDelta(
-            fresh_auto_60, 1.0f / 144.0f, 0);
-        const float fresh_auto_60_back = spatch::hooks::TrackCutsceneBaseDelta(
-            fresh_auto_60, 1.0f / 60.0f, 0);
-        if (!Expect(
-                std::fabs(fresh_auto_144 - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(fresh_auto_60_back - (1.0f / 60.0f)) < 0.00001f &&
-                    std::fabs(fresh_auto_60.stable_delta - (1.0f / 60.0f)) <
-                        0.00001f &&
-                    fresh_auto_60.fallback_candidate_count == 0,
-                "a fresh Auto 60 Hz cadence should survive one 144 Hz sample "
-                "and bounce back")) {
-            return EXIT_FAILURE;
-        }
-
-        const float adopted_auto_fast = spatch::hooks::TrackCutsceneBaseDelta(
-            cadence_tracker, 1.0f / 60.0f, 0);
-        const float adopted_auto_back = spatch::hooks::TrackCutsceneBaseDelta(
-            cadence_tracker, 1.0f / 30.0f, 0);
-        if (!Expect(
-                std::fabs(adopted_auto_fast - (1.0f / 60.0f)) < 0.00001f &&
-                    std::fabs(adopted_auto_back - (1.0f / 30.0f)) < 0.00001f &&
-                    std::fabs(cadence_tracker.stable_delta - (1.0f / 30.0f)) <
-                        0.00001f &&
-                    cadence_tracker.fallback_candidate_count == 0,
-                "an adopted Auto 30 Hz cadence should reject a one-frame "
-                "faster bounce")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker long_frame_tracker{};
-        spatch::hooks::TrackCutsceneBaseDelta(long_frame_tracker, 1.0f / 144.0f,
-                                              0);
-        const float live_40ms = spatch::hooks::TrackCutsceneBaseDelta(
-            long_frame_tracker, 0.040f, 0);
-        const float after_40ms_zero =
-            spatch::hooks::TrackCutsceneBaseDelta(long_frame_tracker, 0.0f, 0);
-        if (!Expect(
-                std::fabs(live_40ms - 0.040f) < 0.00001f &&
-                    std::fabs(after_40ms_zero - (1.0f / 144.0f)) < 0.00001f,
-                "one real long frame should be preserved without poisoning the "
-                "next missing tick")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::ResetCutsceneCadenceTracker(long_frame_tracker);
-        spatch::hooks::TrackCutsceneBaseDelta(long_frame_tracker, 1.0f / 144.0f,
-                                              0);
-        const float new_instance_zero =
-            spatch::hooks::TrackCutsceneBaseDelta(long_frame_tracker, 0.0f, 0);
-        if (!Expect(
-                std::fabs(new_instance_zero - (1.0f / 144.0f)) < 0.00001f,
-                "a new active instance should retain its first sane cadence "
-                "for the next zero frame")) {
-            return EXIT_FAILURE;
-        }
-
-        if (!Expect(std::fabs(spatch::hooks::SelectCutsceneCorrectionDelta(
-                                  0.0014f, 1000) -
-                              0.0014f) < 0.000001f &&
-                        std::fabs(spatch::hooks::SelectCutsceneCorrectionDelta(
-                                      0.0024f, 500) -
-                                  0.0024f) < 0.000001f,
-                    "high-rate cadence matching should retain its documented "
-                    "five-percent tolerance")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto normal_hitch = ResolveCutsceneFrameflowDelta(
-            true, CutscenePauseState{}, true, 0, 0.020f, 1.0f / 120.0f);
-        if (!Expect(
-                !normal_hitch.applied_zero_dt_fix &&
-                    std::fabs(normal_hitch.forwarded_dt - 0.020f) < 0.000001f,
-                "ordinary non-zero hitches should not be quantized by "
-                "frameflow")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto scene_30hz_anomaly = spatch::hooks::ResolveCutsceneSceneTime(
-            true, false, true, false, 1.0f, 1.0f + (1.0f / 30.0f),
-            1.0f / 120.0f);
-        if (!Expect(scene_30hz_anomaly.corrected &&
-                        scene_30hz_anomaly.applied_scene_time > 1.008f &&
-                        scene_30hz_anomaly.applied_scene_time < 1.009f,
-                    "state-aware NIS timing should repair an observed 30 Hz "
-                    "anomaly")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto configured_scene_30hz_fallback =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 1.0f, 1.0f, 1.0f + (1.0f / 30.0f),
-                1.0f / 144.0f, 144);
-        if (!Expect(
-                configured_scene_30hz_fallback.repaired_timing &&
-                    configured_scene_30hz_fallback.applied_scene_time >
-                        1.006f &&
-                    configured_scene_30hz_fallback.applied_scene_time < 1.008f,
-                "an explicit 144 Hz target should repair an initial legacy 30 "
-                "Hz fallback")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker explicit_slowdown{};
-        spatch::hooks::TrackCutsceneBaseDelta(explicit_slowdown, 1.0f / 144.0f,
-                                              144);
-        float previous_raw = 5.0f;
-        float previous_applied = 5.0f;
-        std::array<spatch::hooks::CutsceneSceneTimeDecision, 20>
-            sustained_decisions{};
-        for (std::size_t i = 0; i < sustained_decisions.size(); ++i) {
-            const float tracked = spatch::hooks::TrackCutsceneBaseDelta(
-                explicit_slowdown, 1.0f / 30.0f, 144);
-            const float raw = previous_raw + (1.0f / 30.0f);
-            sustained_decisions[i] = spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, previous_raw, previous_applied, raw,
-                tracked, 144,
-                spatch::hooks::IsLegacyFallbackPending(explicit_slowdown, 144));
-            previous_raw = raw;
-            previous_applied = sustained_decisions[i].applied_scene_time;
-        }
-        const float early_explicit_delta =
-            sustained_decisions[2].applied_scene_time -
-            sustained_decisions[1].applied_scene_time;
-        const float adopted_explicit_delta =
-            sustained_decisions.back().applied_scene_time -
-            sustained_decisions[sustained_decisions.size() - 2]
-                .applied_scene_time;
-        if (!Expect(
-                sustained_decisions[0].repaired_timing &&
-                    sustained_decisions[7].repaired_timing &&
-                    !sustained_decisions.back().repaired_timing &&
-                    early_explicit_delta < 0.034f &&
-                    std::fabs(adopted_explicit_delta - (1.0f / 30.0f)) <
-                        0.00001f,
-                "explicit mode should repair brief 30 Hz leaks then adopt only "
-                "a sustained slowdown")) {
-            return EXIT_FAILURE;
-        }
-
-        spatch::hooks::CutsceneCadenceTracker explicit_60{};
-        spatch::hooks::TrackCutsceneBaseDelta(explicit_60, 1.0f / 144.0f, 144);
-        float explicit_60_last = 0.0f;
-        for (int i = 0; i < 31; ++i) {
-            explicit_60_last = spatch::hooks::TrackCutsceneBaseDelta(
-                explicit_60, 1.0f / 60.0f, 144);
-        }
-        if (!Expect(
-                std::fabs(explicit_60_last - (1.0f / 60.0f)) < 0.00001f &&
-                    std::fabs(explicit_60.stable_delta - (1.0f / 60.0f)) <
-                        0.00001f,
-                "explicit mode should adopt a sustained 60 Hz slowdown after "
-                "duration hysteresis")) {
-            return EXIT_FAILURE;
-        }
-
-        // Integer targets adjacent to the stock 30/60 rates must still be
-        // distinguishable from those fallbacks.  Exercise both the pending
-        // repair decision and the post-adoption state, including the
-        // previously problematic 62-vs-60 snap boundary.
-        for (const int target : {31, 32, 45, 61, 62, 144}) {
-            spatch::hooks::CutsceneCadenceTracker boundary_tracker{};
-            spatch::hooks::TrackCutsceneBaseDelta(boundary_tracker,
-                                                  1.0f / 144.0f, target);
-            const float legacy_delta =
-                target > 60 ? (1.0f / 60.0f) : (1.0f / 30.0f);
-            const float pending_dt = spatch::hooks::TrackCutsceneBaseDelta(
-                boundary_tracker, legacy_delta, target);
-            const auto pending_decision =
-                spatch::hooks::ResolveCutsceneSceneTime(
-                    true, false, true, false, 10.0f, 10.0f,
-                    10.0f + legacy_delta, pending_dt, target,
-                    spatch::hooks::IsLegacyFallbackPending(boundary_tracker,
-                                                           target));
-            if (!Expect(
-                    pending_decision.repaired_timing,
-                    "configured rates near a legacy cadence should repair the "
-                    "pending sample")) {
-                return EXIT_FAILURE;
-            }
-        }
-
-        spatch::hooks::CutsceneCadenceTracker target_62_tracker{};
-        spatch::hooks::TrackCutsceneBaseDelta(target_62_tracker, 1.0f / 144.0f,
-                                              62);
-        for (int i = 0; i < 31; ++i) {
-            spatch::hooks::TrackCutsceneBaseDelta(target_62_tracker,
-                                                  1.0f / 60.0f, 62);
-        }
-        if (!Expect(std::fabs(target_62_tracker.stable_delta - (1.0f / 60.0f)) <
-                            0.00001f &&
-                        !spatch::hooks::IsLegacyFallbackPending(
-                            target_62_tracker, 62),
-                    "a sustained 60 Hz sample must be adopted as 60, not "
-                    "snapped back "
-                    "to 62")) {
-            return EXIT_FAILURE;
-        }
-        const auto adopted_62_scene = spatch::hooks::ResolveCutsceneSceneTime(
-            true, false, true, false, 20.0f, 20.0f, 20.0f + (1.0f / 60.0f),
-            target_62_tracker.stable_delta, 62,
-            spatch::hooks::IsLegacyFallbackPending(target_62_tracker, 62));
-        if (!Expect(
-                !adopted_62_scene.repaired_timing,
-                "an adopted 60 Hz cadence should stop accumulating stale 62 Hz "
-                "repairs")) {
-            return EXIT_FAILURE;
-        }
-        const float recovered_62 = spatch::hooks::TrackCutsceneBaseDelta(
-            target_62_tracker, 1.0f / 144.0f, 62);
-        const float recovered_62_zero =
-            spatch::hooks::TrackCutsceneBaseDelta(target_62_tracker, 0.0f, 62);
-        if (!Expect(
-                std::fabs(recovered_62 - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(recovered_62_zero - (1.0f / 144.0f)) < 0.00001f &&
-                    std::fabs(target_62_tracker.stable_delta -
-                              (1.0f / 144.0f)) < 0.00001f,
-                "a high-rate recovery should clear the adopted legacy cadence "
-                "before a zero sample")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto scene_observed_short_step =
-            spatch::hooks::ResolveCutsceneSceneTime(true, false, true, false,
-                                                    2.0f, 2.022f, 1.0f / 60.0f);
-        if (!Expect(
-                scene_observed_short_step.corrected &&
-                    scene_observed_short_step.applied_scene_time > 2.016f &&
-                    scene_observed_short_step.applied_scene_time < 2.018f,
-                "state-aware NIS timing should retain the observed 21-23 ms "
-                "recovery")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto scene_observed_doubled_step =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 3.0f, 3.043f, 1.0f / 240.0f);
-        if (!Expect(
-                scene_observed_doubled_step.corrected &&
-                    scene_observed_doubled_step.applied_scene_time > 3.004f &&
-                    scene_observed_doubled_step.applied_scene_time < 3.005f,
-                "high-refresh NIS timing should repair the observed doubled "
-                "step")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto scene_hitch = spatch::hooks::ResolveCutsceneSceneTime(
-            true, false, true, false, 1.0f, 1.0f + 0.020f, 1.0f / 120.0f);
-        if (!Expect(!scene_hitch.corrected &&
-                        scene_hitch.applied_scene_time > 1.019f,
-                    "ordinary scene-time hitches should remain measurable")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto matched_long_frame = spatch::hooks::ResolveCutsceneSceneTime(
-            true, false, true, false, 1.0f, 1.040f, 0.040f);
-        if (!Expect(
-                !matched_long_frame.corrected &&
-                    matched_long_frame.applied_scene_time > 1.039f,
-                "a real long frame should be preserved when scene time matches "
-                "live time")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto configured_matched_long_frame =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 1.0f, 1.0f, 1.040f, 0.040f, 120);
-        if (!Expect(
-                !configured_matched_long_frame.repaired_timing &&
-                    configured_matched_long_frame.applied_scene_time > 1.039f,
-                "an explicit target should preserve a genuine matched long "
-                "frame")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto low_rate_43ms_frame =
-            spatch::hooks::ResolveCutsceneSceneTime(true, false, true, false,
-                                                    1.0f, 1.043f, 1.0f / 30.0f);
-        if (!Expect(
-                !low_rate_43ms_frame.repaired_timing &&
-                    low_rate_43ms_frame.applied_scene_time > 1.042f,
-                "the captured 43 ms high-refresh anomaly band should not alter "
-                "30 FPS operation")) {
-            return EXIT_FAILURE;
-        }
-
-        const float tick_240 = 1.0f / 240.0f;
-        const auto repeated_raw_tick_1 =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 0.0f, 0.0f, 0.0f, tick_240, 0);
-        const auto repeated_raw_tick_2 =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, false, 0.0f,
-                repeated_raw_tick_1.applied_scene_time, 0.0f, tick_240, 0);
-        const auto resumed_raw_tick = spatch::hooks::ResolveCutsceneSceneTime(
-            true, false, true, false, 0.0f,
-            repeated_raw_tick_2.applied_scene_time, tick_240, tick_240, 0);
-        if (!Expect(
-                repeated_raw_tick_1.repaired_timing &&
-                    repeated_raw_tick_2.applied_scene_time >
-                        repeated_raw_tick_1.applied_scene_time &&
-                    resumed_raw_tick.applied_scene_time >
-                        repeated_raw_tick_2.applied_scene_time,
-                "separate raw/applied history should remain monotonic across "
-                "repeated high-FPS timestamps")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto sync_resets_history =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, true, true, 0.0f,
-                repeated_raw_tick_2.applied_scene_time, 0.001f, tick_240, 0);
-        const auto new_instance_bypasses_history =
-            spatch::hooks::ResolveCutsceneSceneTime(
-                true, false, false, false, 0.0f,
-                repeated_raw_tick_2.applied_scene_time, 0.001f, tick_240, 0);
-        if (!Expect(
-                !sync_resets_history.corrected &&
-                    std::fabs(sync_resets_history.applied_scene_time - 0.001f) <
-                        0.000001f &&
-                    !new_instance_bypasses_history.corrected &&
-                    std::fabs(new_instance_bypasses_history.applied_scene_time -
-                              0.001f) < 0.000001f,
-                "sync and active-instance transitions should reset accumulated "
-                "scene-time history")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto paused_scene = spatch::hooks::ResolveCutsceneSceneTime(
-            true, true, true, false, 1.0f, 1.0f, 1.0f / 120.0f);
-        if (!Expect(
-                !paused_scene.corrected &&
-                    paused_scene.applied_scene_time == 1.0f,
-                "paused NIS scene time should not be advanced by the fix")) {
-            return EXIT_FAILURE;
-        }
-
-        const auto sync_scene = spatch::hooks::ResolveCutsceneSceneTime(
-            true, false, true, true, 1.0f, 1.0f, 1.0f / 120.0f);
-        if (!Expect(
-                !sync_scene.corrected && sync_scene.applied_scene_time == 1.0f,
-                "explicit NIS synchronization should bypass correction")) {
-            return EXIT_FAILURE;
-        }
-
-        if (!Expect(!spatch::hooks::CanRetainCutsceneTimelineHistory(true, 5.0f,
-                                                                     4.5f),
-                    "an unflagged backward scene-time jump should reset timing "
-                    "history")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(
-                spatch::hooks::CanRetainCutsceneTimelineHistory(true, 5.0f,
-                                                                5.0f),
-                "equal applied scene time should remain a valid timeline")) {
-            return EXIT_FAILURE;
-        }
-        if (!Expect(spatch::hooks::CanRetainCutsceneTimelineHistory(false, 5.0f,
-                                                                    1.0f),
-                    "a reset call should become the valid baseline of its new "
-                    "timeline")) {
             return EXIT_FAILURE;
         }
     }
@@ -6426,7 +7648,7 @@ int main(int argc, char* argv[]) {
                                   {});
         if (!Expect(
                 migrated_text.find("[SPatch]") != std::string::npos &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("AllowUnverifiedBuild=1") !=
                         std::string::npos &&
@@ -6500,7 +7722,6 @@ int main(int argc, char* argv[]) {
                << "UseMaximumRefreshRate=1\n"
                << "Remove120FPSCap=0\n"
                << "Fullscreen=0\n"
-               << "FrameLimiter=3\n"
                << "LowResolutionBuffer=-1\n"
                << "ShadowFilter=0\n"
                << "TextureDetail=1\n"
@@ -6523,7 +7744,6 @@ int main(int argc, char* argv[]) {
                    config.prefer_max_refresh_rate &&
                    !config.remove_hidden_120_fps_cap &&
                    config.override_fullscreen == 0 &&
-                   config.override_fps_limiter == 3 &&
                    config.override_low_res_buffer == -1 &&
                    config.override_shadow_filter == 0 &&
                    config.override_texture_detail_level == 1 &&
@@ -6586,9 +7806,9 @@ int main(int argc, char* argv[]) {
                 routed.restore_character_wetness &&
                     routed.restore_character_sweat &&
                     !routed.warn_low_res_buffer &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
-                    migrated_text.find("RestoreWetness=1") !=
+                    migrated_text.find("RestoreWetness=") ==
                         std::string::npos &&
                     migrated_text.find("RestoreSweat=1") != std::string::npos &&
                     migrated_text.find("restore_character_visual_damage=") ==
@@ -6629,7 +7849,7 @@ int main(int argc, char* argv[]) {
                     migrated.restore_character_sweat &&
                     migrated.wetness_full_time_seconds == 45 &&
                     migrated.wetness_fade_time_seconds == 600 &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("RestoreSweat=1") != std::string::npos &&
                     migrated_text.find("WetnessFullTime=45") !=
@@ -6656,9 +7876,9 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         RemoveIfExists(backup);
         const std::string source_text =
-            "[SPatch]\n"
-            "ConfigVersion=44\n"
-            "restore_character_visual_damage=1\n"
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) +
+            "\nrestore_character_visual_damage=1\n"
             "[Graphics]\n"
             "RestoreVisualDamage=0\n";
         {
@@ -6702,9 +7922,8 @@ int main(int argc, char* argv[]) {
         RemoveIfExists(path);
         RemoveIfExists(backup);
         const std::string source_text =
-            "[SPatch]\n"
-            "ConfigVersion=44\n"
-            "enable_logging=1\n"
+            std::string("[SPatch]\nConfigVersion=") +
+            std::to_string(kConfigVersion) + "\nenable_logging=1\n"
             "[Debug]\n"
             "Logging=0\n"
             "[Diagnostics]\n"
@@ -6764,7 +7983,7 @@ int main(int argc, char* argv[]) {
         if (!Expect(
                 !migrated.restore_original_fog &&
                     !migrated.restore_character_wetness &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("RestoreOriginalFogAndNeon=0") !=
                         std::string::npos &&
@@ -6807,7 +8026,7 @@ int main(int argc, char* argv[]) {
             (std::istreambuf_iterator<char>(backup_stream)), {});
         if (!Expect(
                 !migrated.restore_original_fog &&
-                    migrated_text.find("ConfigVersion=44") !=
+                    migrated_text.find("ConfigVersion=81") !=
                         std::string::npos &&
                     migrated_text.find("RestoreOriginalFogAndNeon=0") !=
                         std::string::npos &&
@@ -6868,6 +8087,7 @@ int main(int argc, char* argv[]) {
         stream.close();
 
         const Config user_names = LoadConfig(path);
+
         if (!Expect(
                 user_names.cutscene_fps == 165 &&
                     !user_names.fix_cutscene_zero_dt &&
@@ -7072,7 +8292,6 @@ int main(int argc, char* argv[]) {
         config.time_step_smoothing = -1;
         config.override_low_res_buffer = -1;
         config.override_shadow_filter = -1;
-        config.override_fps_limiter = -1;
         config.override_texture_detail_level = -1;
         config.override_world_density = -1;
         config.override_motion_blur = 0;
@@ -7345,6 +8564,7 @@ int main(int argc, char* argv[]) {
         config.disable_camera_smoothing = true;
         config.gta_iv_car_camera = true;
         config.gta_iv_bike_camera = true;
+        config.gtav_speed_shake = true;
         config.controller_left_stick_deadzone = 0;
         config.controller_right_stick_deadzone = 15;
         config.fix_nis_actor_restore_duplicates = true;
@@ -7378,6 +8598,7 @@ int main(int argc, char* argv[]) {
                     !safe_plan.effective_config.disable_camera_smoothing &&
                     !safe_plan.effective_config.gta_iv_car_camera &&
                     !safe_plan.effective_config.gta_iv_bike_camera &&
+                    !safe_plan.effective_config.gtav_speed_shake &&
                     safe_plan.effective_config.controller_left_stick_deadzone ==
                         input::kStockDeadzone &&
                     safe_plan.effective_config
@@ -7444,9 +8665,10 @@ int main(int argc, char* argv[]) {
                     !legacy_plan.safe_compatibility_mode &&
                     !legacy_plan.latest_steam_profile &&
                     legacy_plan.effective_config.gta_iv_car_camera &&
-                    legacy_plan.effective_config.gta_iv_bike_camera,
-                "the mapped legacy profile should preserve both enabled GTA "
-                "IV vehicle-camera requests")) {
+                    legacy_plan.effective_config.gta_iv_bike_camera &&
+                    legacy_plan.effective_config.gtav_speed_shake,
+                "the mapped legacy profile should preserve all enabled "
+                "vehicle-camera feature requests")) {
             return EXIT_FAILURE;
         }
 
@@ -7455,6 +8677,49 @@ int main(int argc, char* argv[]) {
         latest_steam.hook_layout_supported = true;
         latest_steam.build_id = "latest_steam";
 
+        Config voice_requests = config;
+        voice_requests.restore_push_voice_lines = true;
+        voice_requests.restore_combat_lines = true;
+        voice_requests.restore_police_voice_lines = true;
+        voice_requests.restore_encourage_voice_lines = true;
+        voice_requests.driving_swear_lines = true;
+        voice_requests.cop_pursuit_swear_lines = true;
+        voice_requests.diag_push_voice_line_events = true;
+        voice_requests.diag_combat_line_events = true;
+        voice_requests.diag_npc_voice_line_events = true;
+        const auto voice_latest =
+            BuildHookInstallPlan(voice_requests, latest_steam).effective_config;
+        const auto voice_legacy =
+            BuildHookInstallPlan(voice_requests, legacy_researched).effective_config;
+        // The speech chain is remapped for the latest layout now
+        // (site-evidence-wave1.md), so voice requests survive the latest
+        // profile; the safe-compatibility profile still fail-closes them
+        // because it never authorizes fixed-RVA hooks at all.
+        if (!Expect(
+                voice_latest.restore_push_voice_lines &&
+                    voice_latest.restore_combat_lines &&
+                    voice_latest.restore_police_voice_lines &&
+                    voice_latest.restore_encourage_voice_lines &&
+                    voice_latest.driving_swear_lines &&
+                    voice_latest.cop_pursuit_swear_lines &&
+                    !BuildSafeCompatibilityConfig(voice_requests)
+                         .cop_pursuit_swear_lines &&
+                    voice_latest.diag_push_voice_line_events &&
+                    voice_latest.diag_combat_line_events &&
+                    voice_latest.diag_npc_voice_line_events &&
+                    voice_legacy.restore_push_voice_lines &&
+                    voice_legacy.restore_combat_lines &&
+                    voice_legacy.restore_police_voice_lines &&
+                    voice_legacy.restore_encourage_voice_lines &&
+                    voice_legacy.driving_swear_lines &&
+                    voice_legacy.cop_pursuit_swear_lines &&
+                    voice_legacy.diag_push_voice_line_events &&
+                    voice_legacy.diag_combat_line_events &&
+                    voice_legacy.diag_npc_voice_line_events,
+                "remapped speech requests must survive the latest-Steam "
+                "profile and stay fail-closed in safe mode")) {
+            return EXIT_FAILURE;
+        }
         const HookInstallPlan latest_plan =
             BuildHookInstallPlan(config, latest_steam);
         if (!Expect(
@@ -7467,32 +8732,55 @@ int main(int argc, char* argv[]) {
                 "latest steam builds should apply the compatibility profile")) {
             return EXIT_FAILURE;
         }
+        // Wave-2 remaps: requested camera/sweat/scaleform/SMAA features must
+        // survive the latest-Steam profile instead of being force-disabled.
+        Config wave2_requests = config;
+        wave2_requests.gta_iv_car_camera = true;
+        wave2_requests.gta_iv_bike_camera = true;
+        wave2_requests.gtav_speed_shake = true;
+        wave2_requests.disable_controller_camera_autocenter = true;
+        wave2_requests.disable_onfoot_camera_autocenter = true;
+        wave2_requests.restore_character_sweat = true;
+        wave2_requests.hook_scaleform_time = true;
+        wave2_requests.hook_scaleform_init = true;
+        wave2_requests.smaa_enable = true;
+        wave2_requests.smaa_disable_stock_aa = true;
+        const HookInstallPlan wave2_latest =
+            BuildHookInstallPlan(wave2_requests, latest_steam);
         if (!Expect(
                 !latest_plan.effective_config.hook_character_regression_probe &&
                     !latest_plan.effective_config.hook_wait_helper &&
-                    !latest_plan.effective_config.hook_scaleform_time &&
-                    !latest_plan.effective_config.hook_scaleform_init &&
                     !latest_plan.effective_config.hook_nis_runtime &&
                     !latest_plan.effective_config.hook_nis_actor_state &&
                     !latest_plan.effective_config.hook_twitch_probe &&
                     !latest_plan.effective_config.hook_scenery_builders &&
                     !latest_plan.effective_config.hook_aa_probe &&
                     !latest_plan.effective_config.hook_aa_fx_probe &&
-                    !latest_plan.effective_config.hook_smaa_present &&
-                    !latest_plan.effective_config.smaa_enable &&
                     !latest_plan.effective_config.hook_post_material_submit &&
                     !latest_plan.effective_config
                          .fix_nis_actor_restore_duplicates &&
-                    latest_plan.effective_config.restore_character_wetness &&
-                    !latest_plan.effective_config.restore_character_sweat &&
-                    !latest_plan.effective_config.gta_iv_car_camera &&
-                    !latest_plan.effective_config.gta_iv_bike_camera &&
                     latest_plan.effective_config
                         .restore_original_eye_reflections &&
                     latest_plan.effective_config.override_rumble_enabled == -1,
-                "latest steam profile should retain only mapped features and "
-                "disable sweat and both vehicle-camera mutations without live "
-                "path evidence")) {
+                "latest steam profile should keep only the still-unmapped "
+                "diag hooks and rumble override fail-closed")) {
+            return EXIT_FAILURE;
+        }
+        if (!Expect(
+                wave2_latest.effective_config.gta_iv_car_camera &&
+                    wave2_latest.effective_config.gta_iv_bike_camera &&
+                    wave2_latest.effective_config.gtav_speed_shake &&
+                    wave2_latest.effective_config
+                        .disable_controller_camera_autocenter &&
+                    wave2_latest.effective_config
+                        .disable_onfoot_camera_autocenter &&
+                    wave2_latest.effective_config.restore_character_sweat &&
+                    wave2_latest.effective_config.hook_scaleform_time &&
+                    wave2_latest.effective_config.hook_scaleform_init &&
+                    wave2_latest.effective_config.smaa_enable &&
+                    wave2_latest.effective_config.smaa_disable_stock_aa,
+                "wave-2 remapped camera, sweat, scaleform, and SMAA requests "
+                "must survive the latest-Steam profile")) {
             return EXIT_FAILURE;
         }
 
@@ -7516,15 +8804,29 @@ int main(int argc, char* argv[]) {
                                 .gta_iv_car_camera == car_value &&
                         combination_legacy.effective_config
                                 .gta_iv_bike_camera == bike_value &&
-                        !combination_latest.effective_config
-                             .gta_iv_car_camera &&
-                        !combination_latest.effective_config
-                             .gta_iv_bike_camera,
-                    "safe and latest-Steam profiles should force both camera "
-                    "flags off while mapped legacy preserves every requested "
-                    "car/bike combination")) {
+                        combination_latest.effective_config
+                                .gta_iv_car_camera == car_value &&
+                        combination_latest.effective_config
+                                .gta_iv_bike_camera == bike_value,
+                    "safe profile should force both camera flags off while "
+                    "the mapped legacy and latest layouts preserve every "
+                    "requested car/bike combination")) {
                 return EXIT_FAILURE;
             }
+        }
+
+        // Pin the request explicitly so the assertion tests profile policy,
+        // not the Config.h default.
+        config.gta_vi_time_clock = true;
+        const HookInstallPlan clock_safe =
+            BuildHookInstallPlan(config, unsupported_allowed);
+        const HookInstallPlan clock_latest =
+            BuildHookInstallPlan(config, latest_steam);
+        if (!Expect(!clock_safe.effective_config.gta_vi_time_clock &&
+                        clock_latest.effective_config.gta_vi_time_clock,
+                    "safe profile should fail-close the GTAVITimeClock "
+                    "detour while the latest-Steam profile keeps it")) {
+            return EXIT_FAILURE;
         }
 
         BuildCheckResult blocked_unsupported{};
@@ -7681,6 +8983,37 @@ int main(int argc, char* argv[]) {
         if (!Expect(result.summary.find("identity_path=sha256") !=
                         std::string::npos,
                     "SHA fallback summary should report sha256 identity")) {
+            RemoveIfExists(path);
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        const auto path = MakeTempIniPath(L"spatch-pe-gog-hash-test.exe");
+        RemoveIfExists(path);
+        if (!Expect(WriteMinimalPeFile(path, 0x11111111u, 0x2000u),
+                    "should be able to write a minimal PE test file")) {
+            return EXIT_FAILURE;
+        }
+
+        const BuildCheckResult result =
+            InspectGameAtPathWithHashCallback(path, &ReturnGogHash);
+        if (!Expect(result.supported && result.hook_layout_supported,
+                    "GoG sha256 should classify as supported with hook "
+                    "layout")) {
+            RemoveIfExists(path);
+            return EXIT_FAILURE;
+        }
+        if (!Expect(result.build_id == "latest_steam",
+                    "GoG sha256 should classify as the latest-Steam layout")) {
+            RemoveIfExists(path);
+            return EXIT_FAILURE;
+        }
+        if (!Expect(result.summary.find("distribution=gog") !=
+                        std::string::npos,
+                    "GoG sha256 summary should carry the distribution=gog "
+                    "tag")) {
             RemoveIfExists(path);
             return EXIT_FAILURE;
         }
@@ -8215,6 +9548,1259 @@ int main(int argc, char* argv[]) {
         }
     }
 #endif
+
+    {
+        // v48 adds the push-voice-line restoration and its diagnostic switch. A
+        // v47 file must migrate, keep its unrelated settings, and default the
+        // new voice-line restore switches on.
+        const auto path =
+            MakeTempIniPath(L"spatch-v48-push-voice-lines-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=47\n"
+            "[Graphics]\nRestoreWetness=0\n"
+            "[Gameplay]\nWorldDensity=2\n"
+            "[Input]\nGTAVSpeedShake=1\n"
+            "GTAVSpeedShakeStrength=231\n"
+            "GTAVSpeedShakeStartSpeedKmh=101\n"
+            "GTAVSpeedShakeFullSpeedKmh=190\n"
+            "; Controller rumble that rises with vehicle speed. 0 = off, 1 = on.\n"
+            "SpeedRumble=0\n"
+            "; Speed (km/h) at which the rumble starts and reaches full strength.\n"
+            "SpeedRumbleStartKmh=60\n"
+            "SpeedRumbleFullKmh=140\n"
+            "; Peak rumble strength as a percentage of full motor output.\n"
+            "SpeedRumbleStrengthPercent=50\n"
+            "[Debug]\nLogging=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        if (!Expect(
+                report.source_version == 47 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    migrated.restore_push_voice_lines &&
+                    !migrated.diag_push_voice_line_events &&
+                    migrated.restore_combat_lines &&
+                    !migrated.diag_combat_line_events &&
+                    !migrated.restore_character_wetness &&
+                    migrated.gtav_speed_shake &&
+                    migrated.gtav_speed_shake_strength_percent == 231 &&
+                    migrated.gtav_speed_shake_start_speed_kmh == 101 &&
+                    migrated.gtav_speed_shake_full_speed_kmh == 190 &&
+                    migrated.enable_logging && !migrated.write_minidumps &&
+                    reloaded.gtav_speed_shake &&
+                    reloaded.gtav_speed_shake_strength_percent == 231 &&
+                    reloaded.gtav_speed_shake_start_speed_kmh == 101 &&
+                    reloaded.gtav_speed_shake_full_speed_kmh == 190 &&
+                    reloaded.enable_logging && !reloaded.write_minidumps &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("RestorePushVoiceLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("PushVoiceLineEvents=") ==
+                        std::string::npos &&
+                    migrated_text.find("RestoreCombatLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("CombatLineEvents=") ==
+                        std::string::npos &&
+                    migrated_text.find("RestoreWetness=0") !=
+                        std::string::npos &&
+                    migrated_text.find("WorldDensity=2") != std::string::npos &&
+                    migrated_text.find("GTAVSpeedShakeStrength=231") !=
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0") &&
+                    reloaded_text == migrated_text &&
+                    backup.filename() == L"SPatch-pre-v81.ini",
+                "v47 migration should add the voice-line keys on by "
+                "default, preserve recognized choices, and keep the configured "
+                "crash-dump value at literal EOF")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v47 to v48 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // v49 adds the restored Wei voice-line families and their diagnostic
+        // switch. A v48 file must migrate, keep its existing push-voice-line
+        // choice, and default the new Wei restore switch on.
+        const auto path =
+            MakeTempIniPath(L"spatch-v49-wei-voice-lines-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=48\n"
+            "[Gameplay]\nRestorePushVoiceLines=1\n"
+            "[Debug]\nLogging=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        if (!Expect(
+                report.source_version == 48 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    migrated.restore_push_voice_lines &&
+                    migrated.restore_combat_lines &&
+                    !migrated.diag_combat_line_events &&
+                    reloaded.restore_push_voice_lines &&
+                    reloaded.restore_combat_lines &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("RestorePushVoiceLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("RestoreCombatLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("CombatLineEvents=") ==
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0") &&
+                    reloaded_text == migrated_text &&
+                    backup.filename() == L"SPatch-pre-v81.ini",
+                "v48 to v49 migration should add the Wei voice-line "
+                "restoration on by default, preserve the push-voice-line "
+                "choice, and keep the configured crash-dump value at literal "
+                "EOF")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v48 to v49 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // v50 renames RestoreWeiVoiceLines -> RestoreCombatLines and
+        // WeiVoiceLineEvents -> CombatLineEvents. A v49 file must migrate,
+        // CARRY the user's enabled choice across the rename, and drop the
+        // old spellings from the rewritten file.
+        const auto path =
+            MakeTempIniPath(L"spatch-v50-combat-lines-rename-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=49\n"
+            "[Gameplay]\nRestorePushVoiceLines=1\nRestoreWeiVoiceLines=1\n"
+            "[Debug]\nLogging=1\nWeiVoiceLineEvents=0\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        if (!Expect(
+                report.source_version == 49 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    migrated.restore_combat_lines &&
+                    !migrated.diag_combat_line_events &&
+                    reloaded.restore_combat_lines &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("RestoreCombatLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("CombatLineEvents=") ==
+                        std::string::npos &&
+                    migrated_text.find("RestoreWeiVoiceLines") ==
+                        std::string::npos &&
+                    migrated_text.find("WeiVoiceLineEvents") ==
+                        std::string::npos &&
+                    migrated_text.find("RestorePushVoiceLines=1") !=
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0") &&
+                    backup.filename() == L"SPatch-pre-v81.ini",
+                "v49 to v50 migration should carry the enabled combat-lines "
+                "choice across the rename, drop the old spellings, and keep "
+                "the configured crash-dump value at literal EOF")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // v51 adds the restored NPC voice-line families (police and crowd
+        // encouragement) and their diagnostic switch. A v50 file must
+        // migrate, keep its existing choices, and default the new restore
+        // switches on (the diagnostic switch stays off). No renames this
+        // time: additive keys only.
+        const auto path =
+            MakeTempIniPath(L"spatch-v51-npc-voice-lines-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=50\n"
+            "[Gameplay]\nRestorePushVoiceLines=1\nRestoreCombatLines=1\n"
+            "[Debug]\nLogging=1\nCombatLineEvents=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        if (!Expect(
+                report.source_version == 50 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    migrated.restore_push_voice_lines &&
+                    migrated.restore_combat_lines &&
+#if !defined(SPATCH_FINAL_RELEASE)
+                    // Final builds force every voice-line diagnostic off at load
+                    // (the SPATCH_FINAL_RELEASE block in Config.cpp), so the
+                    // preserved CombatLineEvents=1 only exists in diagnostic
+                    // builds.
+                    migrated.diag_combat_line_events &&
+#endif
+                    migrated.enable_logging &&
+                    migrated.restore_police_voice_lines &&
+                    migrated.restore_encourage_voice_lines &&
+                    !migrated.diag_npc_voice_line_events &&
+                    reloaded.restore_push_voice_lines &&
+                    reloaded.restore_combat_lines &&
+#if !defined(SPATCH_FINAL_RELEASE)
+                    reloaded.diag_combat_line_events &&
+#endif
+                    reloaded.restore_police_voice_lines &&
+                    reloaded.restore_encourage_voice_lines &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("RestorePushVoiceLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("RestoreCombatLines=1") !=
+                        std::string::npos &&
+#if defined(SPATCH_FINAL_RELEASE)
+                    // Forced-off diagnostics match the default and stay unwritten.
+                    migrated_text.find("CombatLineEvents=") ==
+                        std::string::npos &&
+#else
+                    migrated_text.find("CombatLineEvents=1") !=
+                        std::string::npos &&
+#endif
+                    migrated_text.find("RestorePoliceVoiceLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("RestoreEncourageVoiceLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("NpcVoiceLineEvents=") ==
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0") &&
+                    reloaded_text == migrated_text &&
+                    backup.filename() == L"SPatch-pre-v81.ini",
+                "v50 to v51 migration should add the NPC voice-line "
+                "restorations on by default, preserve every existing choice, "
+                "and keep the configured crash-dump value at literal EOF")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v50 to v51 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // Removing the deferred radio feature must also remove its keys
+        // from an existing configuration, preserving unrelated choices.
+        const auto path =
+            MakeTempIniPath(L"spatch-v57-radio-removal-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=56\n"
+            "[Gameplay]\nRestorePushVoiceLines=1\nGTAVITimeClock=1\nRestoreCutRadio=1\n"
+            "[Audio]\nRadioVolume=40\nRadioDuckGameMusic=1\nRadioHotkey=119\n"
+            "[Debug]\nLogging=1\nRadioEvents=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        if (!Expect(
+                report.source_version == 56 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    migrated.restore_push_voice_lines &&
+                    migrated.gta_vi_time_clock &&
+                    reloaded.restore_push_voice_lines &&
+                    reloaded.gta_vi_time_clock &&
+                    migrated_text.find("RestoreCutRadio") == std::string::npos &&
+                    migrated_text.find("RadioVolume") == std::string::npos &&
+                    migrated_text.find("RadioDuckGameMusic") == std::string::npos &&
+                    migrated_text.find("RadioHotkey") == std::string::npos &&
+                    migrated_text.find("RadioEvents") == std::string::npos &&
+                    migrated_text.find("[Audio]") == std::string::npos &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("GTAVITimeClock=1") !=
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0") &&
+                    reloaded_text == migrated_text &&
+                    backup.filename() == L"SPatch-pre-v81.ini",
+                "v57 migration should remove radio keys, preserve existing choices and keep the "
+                "configured crash-dump value "
+                "at literal EOF")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "radio removal should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // v54 to v55 migration adds the on-foot yaw probe key default-off,
+        // preserves the existing autocenter choice, and keeps an exact backup.
+        const auto path =
+            MakeTempIniPath(L"spatch-v54-onfoot-yaw-probe-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=54\n"
+            "[Input]\nDisableControllerCameraAutocenter=1\n"
+            "[Debug]\nLogging=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        if (!Expect(
+                report.source_version == 54 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    !migrated.diag_onfoot_yaw_probe_events &&
+                    !reloaded.diag_onfoot_yaw_probe_events &&
+                    migrated.disable_controller_camera_autocenter &&
+                    reloaded.disable_controller_camera_autocenter &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("OnFootYawProbeEvents=") ==
+                        std::string::npos &&
+                    migrated_text.find("DisableControllerCameraAutocenter=1") !=
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0"),
+                "v54 to v55 migration should add the on-foot yaw probe key "
+                "off by default and preserve the autocenter choice")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v54 to v55 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        // The migrated key parses canonically without rewriting the file.
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+                      "[Debug]\nLogging=1\nOnFootYawProbeEvents=1\n";
+        }
+        ConfigLoadReport parse_report{};
+        const Config parsed = LoadConfig(path, &parse_report);
+        if (!Expect(
+                parsed.diag_onfoot_yaw_probe_events &&
+                    parse_report.source_version == kConfigVersion &&
+                    parse_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged,
+                "OnFootYawProbeEvents should parse canonically in [Debug]")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // v55 to v56 migration adds the EXPERIMENTAL on-foot no-autocenter
+        // key default-off, preserves the existing vehicle autocenter choice,
+        // and keeps an exact backup.
+        const auto path =
+            MakeTempIniPath(L"spatch-v55-onfoot-hold-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=55\n"
+            "[Input]\nDisableControllerCameraAutocenter=1\n"
+            "[Debug]\nLogging=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        if (!Expect(
+                report.source_version == 55 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    !migrated.disable_onfoot_camera_autocenter &&
+                    !reloaded.disable_onfoot_camera_autocenter &&
+                    migrated.disable_controller_camera_autocenter &&
+                    reloaded.disable_controller_camera_autocenter &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("DisableOnFootCameraAutocenter=0") !=
+                        std::string::npos &&
+                    migrated_text.find("DisableControllerCameraAutocenter=1") !=
+                        std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0"),
+                "v55 to v56 migration should add the experimental on-foot hold "
+                "key off by default and preserve the vehicle autocenter choice")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v55 to v56 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        // The migrated key parses canonically without rewriting the file.
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+                      "[Input]\nDisableOnFootCameraAutocenter=1\n";
+        }
+        ConfigLoadReport parse_report{};
+        const Config parsed = LoadConfig(path, &parse_report);
+        if (!Expect(
+                parsed.disable_onfoot_camera_autocenter &&
+                    parse_report.source_version == kConfigVersion &&
+                    parse_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged,
+                "DisableOnFootCameraAutocenter should parse canonically in [Input]")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+    {
+    {
+        // v63 to v64 adds RestoreCombatLinesAllVoices. It must appear OFF for a
+        // file that predates it, must never disturb RestoreCombatLines itself
+        // (Wei still speaks through his own component unless the new key is on),
+        // and must preserve an explicit choice across a reload.
+        const auto path =
+            MakeTempIniPath(L"spatch-v63-combat-all-voices-migration-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=63\n"
+            "[Gameplay]\nRestoreCombatLines=1\n"
+            "CombatLinesFreeRoamOnly=1\n"
+            "[Debug]\nWriteCrashDumps=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        if (!Expect(
+                report.source_version == 63 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    // the new key arrives defaulted OFF, never silently on
+                    !migrated.restore_combat_lines_all_voices &&
+                    !reloaded.restore_combat_lines_all_voices &&
+                    migrated_text.find("RestoreCombatLinesAllVoices=") ==
+                        std::string::npos &&
+                    // the pre-existing combat-line choices survive untouched
+                    migrated.restore_combat_lines &&
+                    reloaded.restore_combat_lines &&
+                    migrated.restore_combat_lines_free_roam_only &&
+                    reloaded.restore_combat_lines_free_roam_only &&
+                    migrated_text.find("RestoreCombatLines=1") !=
+                        std::string::npos &&
+                    migrated_text.find("CombatLinesFreeRoamOnly=1") !=
+                        std::string::npos &&
+                    migrated_text.find("ConfigVersion=81") != std::string::npos,
+                "v63 to v64 migration should add RestoreCombatLinesAllVoices off "
+                "by default and preserve every existing combat-line choice")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v63 to v64 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+    {
+        // RestoreCombatLinesAllVoices parses canonically from its own key, and
+        // the snake_case spelling works too. A current-version file must not be
+        // rewritten by either.
+        const auto path =
+            MakeTempIniPath(L"spatch-v64-combat-all-voices-parse.ini");
+        RemoveIfExists(path);
+        const std::string canonical_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Gameplay]\nRestoreCombatLines=1\n"
+            "RestoreCombatLinesAllVoices=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << canonical_text;
+        }
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(parsed.restore_combat_lines_all_voices &&
+                        parsed.restore_combat_lines &&
+                        report.persistence == ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == canonical_text,
+                    "RestoreCombatLinesAllVoices should parse in [Gameplay] "
+                    "without a rewrite")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        // The snake_case spelling stays readable from the legacy pre-v6
+        // [SPatch] block, exactly like every other aliased key.
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << "[SPatch]\nConfigVersion=62\n"
+                   << "restore_combat_lines_all_voices=1\n";
+        }
+        if (!Expect(LoadConfig(path).restore_combat_lines_all_voices,
+                    "the snake_case spelling should stay readable")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+    {
+        // A malformed value must fall back to the safe default (off), never on.
+        const auto path =
+            MakeTempIniPath(L"spatch-v64-combat-all-voices-malformed.ini");
+        RemoveIfExists(path);
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << "[SPatch]\nConfigVersion=" << kConfigVersion << "\n"
+                   << "[Gameplay]\nRestoreCombatLinesAllVoices=maybe\n";
+        }
+        if (!Expect(!LoadConfig(path).restore_combat_lines_all_voices,
+                    "a malformed RestoreCombatLinesAllVoices must fall back "
+                    "to off")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+        // v61 to v62 migration removes the scrapped GTA IV on-foot camera
+        // keys, preserves every other choice, and keeps an exact backup.
+        const auto path =
+            MakeTempIniPath(L"spatch-v61-onfoot-camera-removal-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=61\n"
+            "[Input]\nGTAIVOnFootCamera=1\n"
+            "GTAIVOnFootPitchMinDeg=-12\n"
+            "GTAIVOnFootPitchMaxDeg=30\n"
+            "GTAIVOnFootCenteringDelayMs=1200\n"
+            "GTAVSpeedShake=1\n"
+            "[Debug]\nWriteCrashDumps=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        if (!Expect(
+                report.source_version == 61 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    migrated_text.find("GTAIVOnFootCamera") ==
+                        std::string::npos &&
+                    migrated_text.find("GTAIVOnFootPitchMinDeg") ==
+                        std::string::npos &&
+                    migrated_text.find("GTAIVOnFootPitchMaxDeg") ==
+                        std::string::npos &&
+                    migrated_text.find("GTAIVOnFootCenteringDelayMs") ==
+                        std::string::npos &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated.gtav_speed_shake && reloaded.gtav_speed_shake &&
+                    migrated_text.find("GTAVSpeedShake=1") !=
+                        std::string::npos,
+                "v61 to v62 migration should drop the scrapped on-foot camera "
+                "keys and preserve unrelated tuning")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v61 to v62 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+    {
+        // v59 native AgX tonemapping: a current file that already carries
+        // the organized [Tonemapping] block must parse unchanged (no
+        // migration, no rewrite) with the tuned values applied.
+        const auto path =
+            MakeTempIniPath(L"spatch-v58-agx-native-parse-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Tonemapping]\nAgX=1\nAgXLook=MediumHigh\n"
+            "AgXStrength=55\nAgXExposure=150\nAgxDebugBloom=2\n"
+            "[Debug]\nWriteCrashDumps=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(
+                report.source_version == kConfigVersion &&
+                    report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    parsed.agx_enabled && parsed.agx_look == 1 &&
+                    parsed.agx_strength == 55 && parsed.agx_exposure == 150 &&
+                    parsed.agx_debug_bloom == 2 && parsed_text == source_text,
+                "the current schema must parse a native [Tonemapping] block "
+                "unchanged, with AgX enabled, the tuned strength/exposure "
+                "applied and AgxDebugBloom read from its own section")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // v57 to v59 migration: a v57 ShenLong-era file carrying a [Tonemapping]
+        // AgX block must be migrated (backup + organized rewrite) with the
+        // AgX choices preserved, not stripped - v58 and v59 own these keys.
+        const auto path =
+            MakeTempIniPath(L"spatch-v58-agx-migration-preserve-test.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=57\n"
+            "[Graphics]\nShadowResolution=2048\nMotionBlur=-1\n"
+            "[Tonemapping]\nAgX=0\nAgXLook=Neutral\n"
+            "AgXStrength=40\nAgXExposure=200\n"
+            "[Debug]\nWriteCrashDumps=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        if (!Expect(
+                report.source_version == 57 &&
+                    report.persistence ==
+                        ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    !migrated.agx_enabled && migrated.agx_look == 0 &&
+                    migrated.agx_strength == 40 &&
+                    migrated.agx_exposure == 200 &&
+                    !reloaded.agx_enabled && reloaded.agx_look == 0 &&
+                    reloaded.agx_strength == 40 &&
+                    reloaded.agx_exposure == 200 &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("AgX=0") != std::string::npos &&
+                    migrated_text.find("AgXLook=Neutral") !=
+                        std::string::npos &&
+                    migrated_text.find("AgXStrength=40") !=
+                        std::string::npos &&
+                    migrated_text.find("AgXExposure=200") !=
+                        std::string::npos,
+                "v57 to v59 migration must preserve the ShenLong AgX choices "
+                "in the organized [Tonemapping] block instead of stripping "
+                "them")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v57 to v59 AgX migration must keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // AgxDebugBloom is a DIAGNOSTIC, default 0, supported range 0-3. The
+        // boundaries are consumer-visible: 0 is the shipped image, 3 is the
+        // last valid visualisation, and anything outside must clamp into the
+        // range rather than reach the shader as an unsupported #if value.
+        // The key name is spelled once so the canonical PascalCase name and
+        // the legacy snake_case alias are exercised through the same path the
+        // reader uses, rather than a literal repeated at each call site.
+        constexpr const char* kAgxDebugBloomIniKey = "AgxDebugBloom";
+        constexpr const char* kAgxDebugBloomLegacyKey = "agx_debug_bloom";
+        struct AgxDebugBloomCase {
+            const wchar_t* filename;
+            const char* key;
+            const char* value;
+            int expected;
+        };
+        constexpr std::array cases{
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-default.ini",
+                kAgxDebugBloomIniKey, nullptr, 0},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-min.ini",
+                kAgxDebugBloomIniKey, "0", 0},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-colour.ini",
+                kAgxDebugBloomIniKey, "1", 1},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-spread.ini",
+                kAgxDebugBloomIniKey, "2", 2},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-hdr.ini",
+                kAgxDebugBloomIniKey, "3", 3},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-above.ini",
+                kAgxDebugBloomIniKey, "4", 3},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-below.ini",
+                kAgxDebugBloomIniKey, "-1", 0},
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-malformed.ini",
+                kAgxDebugBloomIniKey, "two", 0},
+            // The legacy alias resolves only from the pre-v6 [SPatch] block,
+            // the single legacy location every aliased key accepts; it is not
+            // a second spelling inside [Tonemapping]. The header below matches.
+            AgxDebugBloomCase{
+                L"spatch-v60-agx-debug-bloom-legacy-alias.ini",
+                kAgxDebugBloomLegacyKey, "2", 2},
+        };
+
+        for (const AgxDebugBloomCase& test_case : cases) {
+            const auto path = MakeTempIniPath(test_case.filename);
+            RemoveIfExists(path);
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << (std::string_view(test_case.key) ==
+                                   kAgxDebugBloomLegacyKey
+                               ? "[SPatch]\nConfigVersion=62\n"
+                               : "[SPatch]\nConfigVersion=62\n[Tonemapping]\n");
+                if (test_case.value != nullptr) {
+                    stream << test_case.key << "=" << test_case.value << "\n";
+                }
+            }
+            const Config parsed = LoadConfig(path);
+            if (!Expect(
+                    parsed.agx_debug_bloom == test_case.expected,
+                    "AgxDebugBloom must default to 0, accept 0-3, and clamp "
+                    "out-of-range or malformed values into the supported "
+                    "diagnostic range")) {
+                return EXIT_FAILURE;
+            }
+            RemoveIfExists(path);
+        }
+    }
+
+    {
+        // The mission-suppression keys parse from their public spellings.
+        const auto path = MakeTempIniPath(L"spatch-mission-suppress-parse.ini");
+        RemoveIfExists(path);
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << "[SPatch]\nConfigVersion=62\n[Gameplay]\n"
+                      "CopPursuitLines=1\nCopPursuitLinesFreeRoamOnly=1\n"
+                      "DrivingSwearLines=1\nDrivingSwearLinesFreeRoamOnly=1\n"
+                      "SwearLinesFreeRoamOnly=1\nModernBrakeReverse=1\n"
+                      "NoWheelTurnBack=1\n";
+        }
+        const Config parsed = LoadConfig(path);
+        if (!Expect(parsed.cop_pursuit_swear_lines &&
+                        parsed.cop_pursuit_lines_free_roam_only &&
+                        parsed.driving_swear_lines &&
+                        parsed.driving_swear_lines_free_roam_only &&
+                        parsed.swear_lines_free_roam_only &&
+                        parsed.modern_brake_reverse &&
+                        parsed.no_wheel_turn_back,
+                    "mission-suppression keys must parse")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        // The generated default file must place each key in the section the
+        // loader actually reads. A key emitted under the wrong section parses as
+        // its default, so the setting is visible in the INI but can never be
+        // turned on. Round-trip the writer's own output to prove the two agree.
+        const auto path = MakeTempIniPath(L"spatch-generated-section-placement.ini");
+        RemoveIfExists(path);
+        (void)LoadConfig(path);
+        if (!Expect(std::filesystem::exists(path),
+                    "loading a missing config must create the default file")) {
+            return EXIT_FAILURE;
+        }
+
+        std::string text;
+        {
+            std::ifstream stream(path, std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(stream),
+                        std::istreambuf_iterator<char>());
+        }
+
+        // Parse the generated file into the section each key actually sits
+        // under. Comparing two fixed header offsets is fragile: it depends on
+        // the order the sections happen to be written in.
+        std::vector<std::pair<std::string, std::string>> emitted;
+        std::string current_section;
+        {
+            std::size_t pos = 0;
+            while (pos <= text.size()) {
+                const std::size_t eol = text.find('\n', pos);
+                std::string line = text.substr(
+                    pos,
+                    eol == std::string::npos ? std::string::npos : eol - pos);
+                const std::size_t first = line.find_first_not_of(" \t\r");
+                if (first != std::string::npos) {
+                    const std::size_t last = line.find_last_not_of(" \t\r");
+                    line = line.substr(first, last - first + 1);
+                    if (line.size() >= 2 && line.front() == '[' &&
+                        line.back() == ']') {
+                        current_section = line.substr(1, line.size() - 2);
+                    } else if (line.front() != ';' &&
+                               line.find('=') != std::string::npos) {
+                        emitted.emplace_back(
+                            line.substr(0, line.find('=')), current_section);
+                    }
+                }
+                if (eol == std::string::npos) {
+                    break;
+                }
+                pos = eol + 1;
+            }
+        }
+
+        for (const char* key : {"HideCopRadarIcons", "ModernBrakeReverse"}) {
+            std::string where;
+            for (const auto& entry : emitted) {
+                if (entry.first == key) {
+                    where = entry.second;
+                    break;
+                }
+            }
+            const std::string placed =
+                std::string(key) +
+                " must be written under [Gameplay], the only section the "
+                "loader reads it from, or the setting silently parses as its "
+                "default. The generated file put it under [" +
+                where + "]";
+            if (!Expect(where == "Gameplay", placed.c_str())) {
+                return EXIT_FAILURE;
+            }
+        }
+
+        // A value edited into the generated file must actually take effect.
+        std::string edited = text;
+        for (const char* key : {"HideCopRadarIcons", "ModernBrakeReverse"}) {
+            const std::string from = std::string(key) + "=0";
+            const std::size_t at = edited.find(from);
+            const std::string written =
+                std::string("generated config must write ") + from;
+            if (!Expect(at != std::string::npos, written.c_str())) {
+                return EXIT_FAILURE;
+            }
+            edited.replace(at, from.size(), std::string(key) + "=1");
+        }
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << edited;
+        }
+        const Config reparsed = LoadConfig(path);
+        if (!Expect(reparsed.hide_cop_radar_icons &&
+                        reparsed.modern_brake_reverse,
+                    "keys edited into the generated config must parse back, which "
+                    "requires the writer and the loader to agree on the section")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        // Both new keys parse canonically in their sections without
+        // rewriting a current config file.
+        const auto path = MakeTempIniPath(L"spatch-v48-push-voice-lines-parse.ini");
+        RemoveIfExists(path);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Graphics]\nDisableDOF=1\nDisableCutsceneDOF=1\n"
+            "[Gameplay]\nRestorePushVoiceLines=1\nRestoreCombatLines=1\n"
+            "CombatLinesFreeRoamOnly=1\nRestoreCombatLinesAllVoices=1\n"
+            "DrivingSwearLines=1\n"
+            "RestorePoliceVoiceLines=1\nRestoreEncourageVoiceLines=1\n"
+            "[Debug]\nPushVoiceLineEvents=1\nCombatLineEvents=1\n"
+            "NpcVoiceLineEvents=1\nActionRequestProbe=1\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(parsed.restore_push_voice_lines &&
+                        parsed.diag_push_voice_line_events &&
+                        parsed.restore_combat_lines &&
+                        parsed.restore_combat_lines_free_roam_only &&
+                        parsed.restore_combat_lines_all_voices &&
+                        parsed.driving_swear_lines &&
+                        parsed.disable_dof && parsed.disable_cutscene_dof &&
+                        parsed.probe_action_requests &&
+#if !defined(SPATCH_FINAL_RELEASE)
+                        // Final builds force voice-line diagnostics off at load,
+                        // so the parsed value is false regardless of the file.
+                        parsed.diag_combat_line_events &&
+#endif
+                        parsed.restore_police_voice_lines &&
+                        parsed.restore_encourage_voice_lines &&
+#if !defined(SPATCH_FINAL_RELEASE)
+                        parsed.diag_npc_voice_line_events &&
+#endif
+                        report.persistence == ConfigPersistenceStatus::Unchanged &&
+                        parsed_text == source_text,
+                    "voice-line keys should parse in place without a "
+                    "rewrite")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        // Canonical CopPursuitLines wins over both earlier spellings,
+        // including an explicit 0.
+        const auto path = MakeTempIniPath(L"spatch-cop-pursuit-rename.ini");
+        const std::array<std::pair<std::string, bool>, 10> cases{{
+            {"[Gameplay]\nCopPursuitLines=1\n", true},
+            {"[Gameplay]\nCopPursuitLines=0\n", false},
+            {"[Gameplay]\nCopsPersuitLines=1\n", true},
+            {"[Gameplay]\nCopPursuitSwearLines=1\n", true},
+            {"[Gameplay]\nCopPursuitLines=0\nCopsPersuitLines=1\n", false},
+            {"[Gameplay]\nCopPursuitLines=1\nCopsPersuitLines=0\n", true},
+            {"[Gameplay]\nCopsPersuitLines=0\nCopPursuitSwearLines=1\n", false},
+            {"[Gameplay]\nCopsPersuitLines=1\nCopPursuitSwearLines=0\n", true},
+            {"[Gameplay]\nCopPursuitLines=invalid\n", true},
+            {"[Gameplay]\n", true},
+        }};
+        for (const auto& [keys, expected] : cases) {
+            RemoveIfExists(path);
+            {
+                std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+                stream << "[SPatch]\nConfigVersion=62\n" << keys;
+            }
+            if (!Expect(LoadConfig(path).cop_pursuit_swear_lines == expected,
+                        "pursuit rename must preserve old configs and prefer new key")) {
+                return EXIT_FAILURE;
+            }
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        // Malformed values fall back to the configured defaults.
+        const auto path = MakeTempIniPath(L"spatch-v48-push-voice-lines-malformed.ini");
+        RemoveIfExists(path);
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << "[SPatch]\nConfigVersion=62\n"
+                      "[Gameplay]\nRestorePushVoiceLines=maybe\n"
+                      "RestoreCombatLines=maybe\n"
+                      "RestorePoliceVoiceLines=maybe\n"
+                      "RestoreEncourageVoiceLines=maybe\n"
+                      "[Debug]\nPushVoiceLineEvents=7\nCombatLineEvents=7\n"
+                      "NpcVoiceLineEvents=7\n";
+        }
+        const Config parsed = LoadConfig(path);
+        if (!Expect(parsed.restore_push_voice_lines &&
+                        !parsed.diag_push_voice_line_events &&
+                        parsed.restore_combat_lines &&
+                        !parsed.diag_combat_line_events &&
+                        parsed.restore_police_voice_lines &&
+                        parsed.restore_encourage_voice_lines &&
+                        !parsed.diag_npc_voice_line_events,
+                    "malformed voice-line values must fall back to their "
+                    "defaults")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
+
+    {
+        // A current-format file whose values all diverge from the defaults
+        // must survive the 67 -> 68 migration with every value intact and the
+        // new version stamped on top; nothing may silently reset to a default.
+        const auto path =
+            MakeTempIniPath(L"spatch-v67-divergent-values-migration.ini");
+        const auto backup = ConfigBackupPath(path);
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=67\n"
+            "[Graphics]\nRestoreWetness=0\nRestoreSweat=0\nDisableDOF=1\n"
+            "[Tonemapping]\nAgX=0\n"
+            "[Gameplay]\nHideCopRadarIcons=1\nModernBrakeReverse=1\n"
+            "DisableStuntSlowMo=1\nDisableStuntScreenFx=1\nDynamicRadar=1\n"
+            "[Input]\nDisablePursuitCamera=1\nSpeedRumble=0\n"
+            "[Debug]\nLogging=1\nWriteCrashDumps=0\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+
+        ConfigLoadReport report{};
+        const Config migrated = LoadConfig(path, &report);
+        std::ifstream migrated_stream(path, std::ios::binary);
+        const std::string migrated_text(
+            (std::istreambuf_iterator<char>(migrated_stream)), {});
+        ConfigLoadReport reload_report{};
+        const Config reloaded = LoadConfig(path, &reload_report);
+        std::ifstream reloaded_stream(path, std::ios::binary);
+        const std::string reloaded_text(
+            (std::istreambuf_iterator<char>(reloaded_stream)), {});
+        if (!Expect(
+                report.source_version == 67 &&
+                    report.persistence == ConfigPersistenceStatus::Migrated &&
+                    reload_report.source_version == kConfigVersion &&
+                    reload_report.persistence ==
+                        ConfigPersistenceStatus::Unchanged &&
+                    !migrated.restore_character_wetness &&
+                    !migrated.restore_character_sweat && migrated.disable_dof &&
+                    !migrated.agx_enabled && migrated.hide_cop_radar_icons &&
+                    migrated.modern_brake_reverse &&
+                    migrated.disable_stunt_slow_mo &&
+                    migrated.disable_stunt_screen_fx && migrated.dynamic_radar &&
+                    migrated.disable_pursuit_camera && !migrated.speed_rumble &&
+                    migrated.enable_logging && !migrated.write_minidumps &&
+                    migrated_text.find("ConfigVersion=81") !=
+                        std::string::npos &&
+                    migrated_text.find("RestoreWetness=0") !=
+                        std::string::npos &&
+                    migrated_text.find("RestoreSweat=0") !=
+                        std::string::npos &&
+                    migrated_text.find("DisableDOF=1") != std::string::npos &&
+                    migrated_text.find("AgX=0") != std::string::npos &&
+                    migrated_text.find("HideCopRadarIcons=1") !=
+                        std::string::npos &&
+                    migrated_text.find("ModernBrakeReverse=1") !=
+                        std::string::npos &&
+                    migrated_text.find("DisableStuntSlowMo=1") !=
+                        std::string::npos &&
+                    migrated_text.find("DisableStuntScreenFx=1") !=
+                        std::string::npos &&
+                    migrated_text.find("DynamicRadar=1") != std::string::npos &&
+                    migrated_text.find("DisablePursuitCamera=1") !=
+                        std::string::npos &&
+                    migrated_text.find("SpeedRumble=0") != std::string::npos &&
+                    migrated_text.find("Logging=1") != std::string::npos &&
+                    migrated_text.ends_with("WriteCrashDumps=0") &&
+                    reloaded_text == migrated_text &&
+                    backup.filename() == L"SPatch-pre-v81.ini",
+                "a v67 file with divergent values must migrate without "
+                "resetting any of them")) {
+            return EXIT_FAILURE;
+        }
+        std::ifstream backup_stream(backup, std::ios::binary);
+        const std::string backup_text(
+            (std::istreambuf_iterator<char>(backup_stream)), {});
+        if (!Expect(backup_text == source_text,
+                    "v67 to v68 migration should keep an exact pre-migration "
+                    "backup")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+        RemoveIfExists(backup);
+    }
+
+    {
+        // GTA VI time clock: the canonical [Gameplay] PascalCase keys must be
+        // readable (regression: the missing IniKeyAlias entries made the
+        // reader look for the snake_case names and silently default off).
+        const std::string source_text =
+            "[SPatch]\nConfigVersion=" + std::to_string(kConfigVersion) + "\n"
+            "[Gameplay]\nGTAVITimeClock=1\nGTAVITimeClockDayMinutes=200\n";
+        const auto path = MakeTempIniPath(
+            L"spatch-v52-gta-vi-time-clock-canonical.ini");
+        RemoveIfExists(path);
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << source_text;
+        }
+        ConfigLoadReport report{};
+        const Config parsed = LoadConfig(path, &report);
+        std::ifstream parsed_stream(path, std::ios::binary);
+        const std::string parsed_text(
+            (std::istreambuf_iterator<char>(parsed_stream)), {});
+        if (!Expect(
+                parsed.gta_vi_time_clock &&
+                    parsed.gta_vi_time_clock_day_minutes == 200 &&
+                    report.source_version == kConfigVersion &&
+                    report.persistence == ConfigPersistenceStatus::Unchanged &&
+                    parsed_text == source_text,
+                "GTAVITimeClock canonical keys in [Gameplay] must be parsed")) {
+            return EXIT_FAILURE;
+        }
+        // Snake_case aliases must resolve to the same fields.
+        const std::string alias_text =
+            "[SPatch]\nConfigVersion=62\n"
+            "[Gameplay]\ngta_vi_time_clock=1\ngta_vi_time_clock_day_minutes=90\n";
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            stream << alias_text;
+        }
+        const Config parsed_alias = LoadConfig(path, nullptr);
+        if (!Expect(
+                parsed_alias.gta_vi_time_clock &&
+                    parsed_alias.gta_vi_time_clock_day_minutes == 90,
+                "gta_vi_time_clock snake_case aliases must be parsed")) {
+            return EXIT_FAILURE;
+        }
+        RemoveIfExists(path);
+    }
 
     std::cout << "SPatch ConfigVersionTests passed\n";
     return EXIT_SUCCESS;

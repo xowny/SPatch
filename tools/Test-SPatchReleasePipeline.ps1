@@ -127,7 +127,14 @@ function Remove-FixtureSafely([string] $Path) {
             ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
         } | Sort-Object { $_.FullName.Length } -Descending)
     foreach ($reparseItem in $reparseItems) {
-        Remove-Item -LiteralPath $reparseItem.FullName -Force
+        # Windows PowerShell 5.1 can throw an internal NullReferenceException
+        # when Remove-Item targets a directory junction. Delete only the
+        # reparse entry itself; never recurse through its target.
+        if ($reparseItem.PSIsContainer) {
+            [IO.Directory]::Delete($reparseItem.FullName, $false)
+        } else {
+            [IO.File]::Delete($reparseItem.FullName)
+        }
     }
     $remainingReparse = @(Get-ChildItem -LiteralPath $full -Force -Recurse |
         Where-Object {
@@ -342,7 +349,7 @@ try {
     }
     Assert-True (-not (Test-Path -LiteralPath $reparseArchive)) `
         'Reparse rejection still created an archive.'
-    Remove-Item -LiteralPath $junction -Force
+    [IO.Directory]::Delete($junction, $false)
     $results.Add('reparse-rejection')
 
     $probeScript = Join-Path $fixtureRoot 'Bind-Probe.ps1'
@@ -386,8 +393,8 @@ param([Parameter(Mandatory)][string]$GameRoot,
     [IO.File]::Copy($isolatedArtifact, (Join-Path $isolatedPackage 'SPatch.asi'))
     foreach ($payload in @(
             @{ Path = 'SPatch.ini'; Text = "[SPatch]`nConfigVersion=1`n" }
-            @{ Path = 'README.md'; Text = 'fixture readme' }
-            @{ Path = 'THIRD_PARTY_NOTICES.md'; Text = 'fixture notices' }
+            @{ Path = 'README.txt'; Text = 'fixture readme' }
+            @{ Path = 'THIRD_PARTY_NOTICES.txt'; Text = 'fixture notices' }
             @{ Path = 'licenses\MinHook-BSD-2-Clause.txt'; Text = 'fixture minhook' }
             @{ Path = 'licenses\SMAA-MIT.txt'; Text = 'fixture smaa' })) {
         [IO.File]::WriteAllText(
@@ -397,8 +404,8 @@ param([Parameter(Mandatory)][string]$GameRoot,
     $manifestLines = [Collections.Generic.List[string]]::new()
     foreach ($relative in @(
             'licenses/MinHook-BSD-2-Clause.txt', 'licenses/SMAA-MIT.txt',
-            'README.md', 'SPatch.asi', 'SPatch.ini',
-            'THIRD_PARTY_NOTICES.md')) {
+            'README.txt', 'SPatch.asi', 'SPatch.ini',
+            'THIRD_PARTY_NOTICES.txt')) {
         $payloadPath = Join-Path $isolatedPackage $relative.Replace('/', '\')
         $payloadHash = (Get-FileHash -LiteralPath $payloadPath `
             -Algorithm SHA256).Hash
@@ -465,7 +472,7 @@ param([Parameter(Mandatory)][string]$GameRoot,
             -BuildInfoPath (Join-Path $isolatedRepo 'src\BuildInfo.h') `
             -AsiLoaderPath (Join-Path $reparseGame 'dinput8.dll') | Out-Null
     }
-    Remove-Item -LiteralPath $reparseGame -Force
+    [IO.Directory]::Delete($reparseGame, $false)
     Assert-True ((Get-TreeFingerprint @($fakeGame)) -ceq $gameBefore) `
         'Reparse-root rejection mutated the fake game target.'
     $results.Add('deploy-receipt-and-no-mutation')

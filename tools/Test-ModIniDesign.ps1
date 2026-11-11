@@ -129,11 +129,16 @@ if ($sections.Count -eq 0) {
     if ($actualPrimary.Name -ine $Primary) {
         $issues.Add("${Path}:$($actualPrimary.Line): first section must be [$Primary]")
     }
-    $primaryKeys = if ($orderedKeys.ContainsKey($Primary)) {
-        $orderedKeys[$Primary]
-    } else {
-        [Collections.Generic.List[string]]::new()
-    }
+    # The if-expression unrolls its result, so a primary section with exactly
+    # one key handed back the key STRING itself; .Count then threw under
+    # StrictMode and [0] would have indexed a character. @() re-wraps every
+    # branch into an array.
+    $primaryKeys = @(
+        if ($orderedKeys.ContainsKey($Primary)) {
+            $orderedKeys[$Primary]
+        } else {
+            [Collections.Generic.List[string]]::new()
+        })
     if ($primaryKeys.Count -eq 0 -or $primaryKeys[0] -ine 'ConfigVersion') {
         $issues.Add("${Path}:$($actualPrimary.Line): ConfigVersion must be the first key in the primary section")
     }

@@ -254,6 +254,7 @@ BuildCheckResult InspectGameAtPathWithHashCallback(const std::filesystem::path& 
         result.exe_path, result.file_size, result.time_date_stamp, result.size_of_image);
     bool legacy_match = false;
     bool latest_steam_match = false;
+    bool gog_match = false;
     std::string identity_path = "unknown";
 
     if (pe_ok) {
@@ -270,7 +271,13 @@ BuildCheckResult InspectGameAtPathWithHashCallback(const std::filesystem::path& 
         if (result.hash_computed) {
             identity_path = "sha256";
             legacy_match = result.sha256 == build_info::kLegacySha256;
-            latest_steam_match = result.sha256 == build_info::kLatestSteamSha256;
+            gog_match = result.sha256 == build_info::kGogSha256;
+            // The GoG exe shares the latest-Steam code layout (39-byte diff
+            // limited to import names, save paths, and offline-check branches;
+            // see BuildInfo.h), so it classifies as the same layout with a
+            // distribution tag for the log.
+            latest_steam_match =
+                result.sha256 == build_info::kLatestSteamSha256 || gog_match;
             if (legacy_match) {
                 result.build_id = "legacy_researched";
             } else if (latest_steam_match) {
@@ -332,6 +339,9 @@ BuildCheckResult InspectGameAtPathWithHashCallback(const std::filesystem::path& 
             << " supported=" << (result.supported ? "yes" : "no")
             << " hook_layout=" << hook_layout_text
             << " build_id=" << result.build_id;
+    if (gog_match) {
+        summary << " distribution=gog";
+    }
     result.summary = summary.str();
 
     return result;

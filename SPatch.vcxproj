@@ -121,14 +121,24 @@
     <ClCompile Include="src\Logger.cpp" />
     <ClCompile Include="src\Main.cpp" />
     <ClCompile Include="src\PedestrianTiming.cpp" />
+    <ClCompile Include="src\PoolDiagnostics.cpp" />
+    <ClCompile Include="src\PoolHeadroom.cpp" />
     <ClCompile Include="src\RuntimePatch.cpp" />
+    <ClCompile Include="src\ShadowScale.cpp" />
     <ClCompile Include="src\SmaaRuntime.cpp" />
+    <ClCompile Include="src\StimulusTelemetry.cpp" />
+    <ClCompile Include="src\StimulusEmitterProbe.cpp" />
+    <ClCompile Include="src\StimulusUidSlotProbe.cpp" />
+    <ClCompile Include="src\StimulusInitEmitterProbe.cpp" />
+    <ClCompile Include="src\AgxRuntime.cpp" />
     <ClCompile Include="src\VersionGuard.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\ArchiveEntryPolicy.h" />
     <ClInclude Include="src\BigFileIndexPolicy.h" />
     <ClInclude Include="src\BootstrapPolicy.h" />
+    <ClInclude Include="src\FrameLimiterPolicy.h" />
+    <ClInclude Include="src\ShadowScale.h" />
     <ClInclude Include="src\ChunkStreamPolicy.h" />
     <ClInclude Include="src\BuildInfo.h" />
     <ClInclude Include="src\Config.h" />
@@ -137,6 +147,7 @@
     <ClInclude Include="src\EngineFixes.h" />
     <ClInclude Include="src\FogRestorationPolicy.h" />
     <ClInclude Include="src\FogSlicingPolicy.h" />
+    <ClInclude Include="src\GTAVSpeedShakePolicy.h" />
     <ClInclude Include="src\Hooks.h" />
     <ClInclude Include="src\HooksSummary.h" />
     <ClInclude Include="src\HookTargetGuard.h" />
@@ -144,14 +155,28 @@
     <ClInclude Include="src\Logger.h" />
     <ClInclude Include="src\NisActorProbe.h" />
     <ClInclude Include="src\PedestrianTiming.h" />
+    <ClInclude Include="src\PoolDiagnostics.h" />
+    <ClInclude Include="src\PoolHeadroom.h" />
+    <ClInclude Include="src\PushVoiceLinePolicy.h" />
+    <ClInclude Include="src\WeiVoiceLinePolicy.h" />
     <ClInclude Include="src\QFileIoPolicy.h" />
     <ClInclude Include="src\QcmpPolicy.h" />
     <ClInclude Include="src\RuntimePatch.h" />
     <ClInclude Include="src\SmaaRuntime.h" />
+    <ClInclude Include="src\StimulusTelemetry.h" />
+    <ClInclude Include="src\StimulusEmitterProbe.h" />
+    <ClInclude Include="src\StimulusUidSlotProbe.h" />
+    <ClInclude Include="src\StimulusInitEmitterProbe.h" />
     <ClInclude Include="src\SmaaShaderSource.inl" />
+    <ClInclude Include="src\AgxPolicy.h" />
+    <ClInclude Include="src\AgxRuntime.h" />
+    <ClInclude Include="src\AgxShaderSource.inl" />
+    <ClInclude Include="src\AgxToneMapping.h" />
     <ClInclude Include="src\SystemLibrary.h" />
     <ClInclude Include="src\TextureFilteringPolicy.h" />
+    <ClInclude Include="src\VehicleBeamLightPolicy.h" />
     <ClInclude Include="src\VehicleCameraPolicy.h" />
+    <ClInclude Include="src\VehicleLightShadowPolicy.h" />
     <ClInclude Include="src\VersionGuard.h" />
   </ItemGroup>
   <ItemGroup>
@@ -159,9 +184,11 @@
     <None Include="third_party\smaa\AreaTex.h" />
     <None Include="third_party\smaa\SearchTex.h" />
     <None Include="third_party\smaa\LICENSE.txt" />
-    <None Include="artifacts\release-notices\THIRD_PARTY_NOTICES.md" />
+    <None Include="artifacts\release-notices\THIRD_PARTY_NOTICES.txt" />
     <None Include="artifacts\release-notices\licenses\MinHook-BSD-2-Clause.txt" />
     <None Include="artifacts\release-notices\licenses\SMAA-MIT.txt" />
+    <None Include="artifacts\release-notices\licenses\ThreeJS-MIT.txt" />
+    <None Include="artifacts\release-notices\licenses\Filament-Apache-2.0.txt" />
     <None Include="artifacts\release-staging\SPatch-default-v*.ini" />
     <None Include="tools\Build-SPatchRelease.ps1" />
     <None Include="tools\Deploy-SPatchArtifact.ps1" />
@@ -177,6 +204,9 @@
   </Target>
   <Target Name="ValidateSmaaSource" BeforeTargets="PrepareForBuild">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\Verify-SmaaSource.ps1&quot;" />
+  </Target>
+  <Target Name="ValidateAgxSource" BeforeTargets="PrepareForBuild">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\Verify-AgxSource.ps1&quot;" />
   </Target>
   <Target Name="AcquireFinalBuildLock"
           BeforeTargets="PrepareForBuild"

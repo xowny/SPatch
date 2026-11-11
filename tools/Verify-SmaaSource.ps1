@@ -33,6 +33,7 @@ foreach ($entry in $expectedHashes.GetEnumerator()) {
 $sourcePath = Join-Path $root 'third_party\smaa\SMAA.hlsl'
 $embeddedPath = Join-Path $root 'src\SmaaShaderSource.inl'
 $runtimePath = Join-Path $root 'src\SmaaRuntime.cpp'
+$shadersPath = Join-Path $root 'src\SmaaRuntime.h'
 $source = [Text.Encoding]::GetEncoding(1252).GetString(
     [IO.File]::ReadAllBytes($sourcePath))
 $embeddedText = [IO.File]::ReadAllText($embeddedPath)
@@ -80,14 +81,69 @@ if ((Normalize-SmaaText $canonicalBuilder.ToString()) -cne
 }
 
 $runtimeText = [IO.File]::ReadAllText($runtimePath)
+$shadersText = [IO.File]::ReadAllText($shadersPath)
 $headerMatch = [regex]::Match(
-    $runtimeText,
-    'static const char\* kHeader = R"SMAAHLSL\((?<shader>[\s\S]*?)\)SMAAHLSL";')
+    $shadersText,
+    'static constexpr std::string_view kHeader = R"SMAAHLSL\((?<shader>[\s\S]*?)\)SMAAHLSL";')
 $footerMatch = [regex]::Match(
-    $runtimeText,
-    'static const char\* kFooter = R"SMAAHLSL\((?<shader>[\s\S]*?)\)SMAAHLSL";')
+    $shadersText,
+    'static constexpr std::string_view kFooter = R"SMAAHLSL\((?<shader>[\s\S]*?)\)SMAAHLSL";')
 if (-not $headerMatch.Success -or -not $footerMatch.Success) {
     throw 'The exact runtime SMAA header/footer could not be reconstructed.'
+}
+
+# Assembly-order contract: the threshold override must be appended after the
+# chunks (the preset block inside them defines SMAA_THRESHOLD
+# unconditionally; an earlier override is a redefinition warning and X3129
+# under warnings-as-errors) and before the footer.
+$assemblyOrderContract = ('(?s)source\.append\(kHeader\);.*?' +
+    'source\.append\(preset_define\);.*?' +
+    'for \(const std::string_view chunk : kSmaaShaderSourceChunks\).*?' +
+    'if \(threshold_override\) \{\s*source\.append\(SmaaThresholdDefine\(threshold\)\);\s*\}' +
+    '\s*source\.append\(kFooter\);')
+if (-not [regex]::IsMatch($shadersText, $assemblyOrderContract)) {
+    throw 'The SMAA shader assembly order drifted: the threshold override must follow the chunks.'
+}
+# The C++ source stores the define fragments with escaped \n sequences across
+# adjacent string literals, so this contract checks each escaped fragment.
+$thresholdDefineFragments = @(
+    '"#ifdef SMAA_THRESHOLD\n"',
+    '"#undef SMAA_THRESHOLD\n"',
+    '"#endif\n"',
+    '"#define SMAA_THRESHOLD %.6f\n"')
+foreach ($fragment in $thresholdDefineFragments) {
+    if (-not $shadersText.Contains($fragment)) {
+        throw "The SMAA threshold override must undef the preset value before redefining it (missing fragment: $fragment)."
+    }
+}
+
+$stabilizerEmbeddedPath = Join-Path $root 'src\IconStabilizerShaderSource.inl'
+$stabilizerEmbeddedText = [IO.File]::ReadAllText($stabilizerEmbeddedPath)
+$stabilizerChunkMatches = [regex]::Matches(
+    $stabilizerEmbeddedText,
+    'R"__SPATCH_STAB__\((?<chunk>.*?)\)__SPATCH_STAB__"',
+    [Text.RegularExpressions.RegexOptions]::Singleline)
+if ($stabilizerChunkMatches.Count -ne 1) {
+    throw 'IconStabilizerShaderSource.inl must carry exactly one embedded stabilizer chunk.'
+}
+if ($stabilizerEmbeddedText.Contains([char]0xFFFD)) {
+    throw 'IconStabilizerShaderSource.inl contains a Unicode replacement character.'
+}
+$stabilizerRequiredFragments = @(
+    'float4 IconStabilizerPS(float4 svpos : SV_POSITION) : SV_TARGET',
+    '#define STAB_CONTRAST_GATE 0.10',
+    'colorTex.Load')
+foreach ($fragment in $stabilizerRequiredFragments) {
+    if (-not $stabilizerEmbeddedText.Contains($fragment)) {
+        throw "The embedded icon-stabilizer shader is missing the required fragment: $fragment."
+    }
+}
+$fxaaCodeTokens = @('FxaaPixelShader', 'FXAA_PC', 'FXAA_HLSL', 'FxaaTex',
+    'FXAA_QUALITY', 'kFxaaShaderSourceChunks')
+foreach ($token in $fxaaCodeTokens) {
+    if ($stabilizerEmbeddedText.Contains($token)) {
+        throw "The icon stabilizer must not embed FXAA code (found $token)."
+    }
 }
 
 $presetContracts = [ordered]@{
@@ -149,6 +205,29 @@ foreach ($contract in $runtimePredicationContracts) {
     if (-not [regex]::IsMatch($runtimeText, $contract)) {
         throw 'The runtime SMAA predication or failed-frame recovery contract drifted.'
     }
+}
+
+# FXAA removal contract: the FXAA assist was fully removed (vendor header,
+# shader include, pipeline objects, config key). None of it may return.
+$fxaaRemovalTokens = @('FxaaShaderSource', 'FXAAPixelShader', 'fxaa_ps',
+    'kFxaaShaderSourceChunks', 'SetFxaaAssist', 'FXAAAssist')
+foreach ($path in @($runtimePath, $shadersPath)) {
+    $text = [IO.File]::ReadAllText($path)
+    foreach ($token in $fxaaRemovalTokens) {
+        if ($text.Contains($token)) {
+            throw "FXAA was removed from SPatch but $([IO.Path]::GetFileName($path)) still references $token."
+        }
+    }
+}
+
+# Icon-stabilizer contract: the stabilizer is the only post-SMAA assist pass
+# and must be driven solely by the icon_stabilizer flag.
+$stabilizerContract =
+    '(?s)const bool assist_pass =\s*' +
+    'g_icon_stabilizer\.load\(!?std::memory_order_acquire\) &&\s*' +
+    'g_pipeline\.stabilizer_ps != nullptr'
+if (-not [regex]::IsMatch($runtimeText, $stabilizerContract)) {
+    throw 'The icon-stabilizer must be the only post-SMAA assist pass (contract drifted).'
 }
 
 function Find-Fxc {
@@ -216,12 +295,18 @@ $entryPoints = @(
 )
 $compiled = 0
 $reflectedShaders = 0
+$thresholdOverrideDefine = "#ifdef SMAA_THRESHOLD`n#undef SMAA_THRESHOLD`n#endif`n#define SMAA_THRESHOLD 0.200000`n"
 foreach ($preset in $presetContracts.GetEnumerator()) {
     $shaderPath = Join-Path $validationRoot "smaa-preset-$($preset.Key).hlsl"
     $shaderText = $headerMatch.Groups['shader'].Value +
         $preset.Value.Define + $runtimeBuilder.ToString() +
         $footerMatch.Groups['shader'].Value
     [IO.File]::WriteAllText($shaderPath, $shaderText, [Text.UTF8Encoding]::new($false))
+    $overrideShaderPath = Join-Path $validationRoot "smaa-preset-$($preset.Key)-threshold-override.hlsl"
+    $overrideShaderText = $headerMatch.Groups['shader'].Value +
+        $preset.Value.Define + $runtimeBuilder.ToString() +
+        $thresholdOverrideDefine + $footerMatch.Groups['shader'].Value
+    [IO.File]::WriteAllText($overrideShaderPath, $overrideShaderText, [Text.UTF8Encoding]::new($false))
 
     foreach ($entry in $entryPoints) {
         $outputPath = Join-Path $validationRoot `
@@ -256,16 +341,66 @@ foreach ($preset in $presetContracts.GetEnumerator()) {
         }
         ++$reflectedShaders
         ++$compiled
+
+        $overrideOutputPath = Join-Path $validationRoot `
+            "smaa-preset-$($preset.Key)-threshold-override-$($entry.Name).cso"
+        $overrideArguments = @(
+            '/nologo', '/WX', '/Ges', '/Gis', '/O3',
+            '/T', $entry.Profile,
+            '/E', $entry.Name,
+            '/Fo', $overrideOutputPath,
+            $overrideShaderPath)
+        $overrideOutput = @(& $fxc @overrideArguments 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "FXC rejected SMAA preset $($preset.Key) $($entry.Name) with the threshold override: $($overrideOutput -join [Environment]::NewLine)"
+        }
+        ++$compiled
     }
 }
-if ($compiled -ne 24) {
-    throw "SMAA shader validation coverage drifted: expected 24 variants, compiled $compiled."
+if ($compiled -ne 48) {
+    throw "SMAA shader validation coverage drifted: expected 48 variants (canonical + threshold override), compiled $compiled."
 }
 if ($reflectedShaders -ne 24) {
     throw "SMAA resource reflection coverage drifted: expected 24 shaders, reflected $reflectedShaders."
 }
 
-Write-Host "Validated SMAA vendor revision $upstreamRevision, exact embedded reconstruction, all 24 runtime shader variants, and every reflected cbuffer/texture/sampler binding."
+$stabilizerBuilder = [Text.StringBuilder]::new()
+foreach ($match in $stabilizerChunkMatches) {
+    [void]$stabilizerBuilder.Append($match.Groups['chunk'].Value.Replace("`r`n", "`n").Replace("`r", "`n"))
+}
+$stabilizerShaderPath = Join-Path $validationRoot 'icon-stabilizer.hlsl'
+[IO.File]::WriteAllText($stabilizerShaderPath, $stabilizerBuilder.ToString(), [Text.UTF8Encoding]::new($false))
+$stabilizerOutputPath = Join-Path $validationRoot 'icon-stabilizer.cso'
+$stabilizerArguments = @(
+    '/nologo', '/WX', '/Ges', '/Gis', '/O3',
+    '/T', 'ps_5_0',
+    '/E', 'IconStabilizerPS',
+    '/Fo', $stabilizerOutputPath,
+    $stabilizerShaderPath)
+$stabilizerOutput = @(& $fxc @stabilizerArguments 2>&1)
+if ($LASTEXITCODE -ne 0) {
+    throw "FXC rejected the icon-stabilizer pixel shader: $($stabilizerOutput -join [Environment]::NewLine)"
+}
+$stabilizerDumpOutput = @(& $fxc /nologo /dumpbin $stabilizerOutputPath 2>&1)
+if ($LASTEXITCODE -ne 0) {
+    throw "FXC could not reflect the icon-stabilizer pixel shader: $($stabilizerDumpOutput -join [Environment]::NewLine)"
+}
+$stabilizerBindingMatches = [regex]::Matches(
+    ($stabilizerDumpOutput -join [Environment]::NewLine),
+    '(?m)^\s*//\s+(?<Name>[A-Za-z_][A-Za-z0-9_]*)\s+(?<Type>cbuffer|texture|sampler)\s+.*?\s+(?<Bind>cb\d+|[tsu]\d+)\s+(?<Count>\d+)\s*$')
+$stabilizerActualBindings = @($stabilizerBindingMatches | ForEach-Object {
+    '{0}:{1}:{2}:{3}' -f $_.Groups['Name'].Value,
+        $_.Groups['Type'].Value,
+        $_.Groups['Bind'].Value,
+        $_.Groups['Count'].Value
+} | Sort-Object)
+$stabilizerExpectedBindings = @('SMAAConstants:cbuffer:cb0:1', 'colorTex:texture:t0:1')
+if ([string]::Join('|', $stabilizerActualBindings) -cne
+    [string]::Join('|', ($stabilizerExpectedBindings | Sort-Object))) {
+    throw "Icon-stabilizer binding mismatch. Expected [$($stabilizerExpectedBindings -join ', ')], found [$($stabilizerActualBindings -join ', ')]."
+}
+
+Write-Host "Validated SMAA vendor revision $upstreamRevision, exact embedded reconstruction, all 48 runtime shader variants (canonical + threshold override), the icon-stabilizer pixel shader under /WX with no FXAA code anywhere in the runtime, and every reflected cbuffer/texture/sampler binding."
 } finally {
     if (Test-Path -LiteralPath $validationRoot) {
         $checkedValidationRoot = [IO.Path]::GetFullPath($validationRoot)

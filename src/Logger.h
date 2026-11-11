@@ -13,6 +13,9 @@ void Info(std::string_view message);
 void Warn(std::string_view message);
 void Error(std::string_view message);
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
 void InfoF(const char* format, ...);
 void WarnF(const char* format, ...);
 void ErrorF(const char* format, ...);

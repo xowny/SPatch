@@ -21,7 +21,7 @@ if (-not (Test-Path -LiteralPath $safetyHelper -PathType Leaf)) {
     throw "Live harness safety helper is missing: $safetyHelper"
 }
 . $safetyHelper
-if ($script:SPatchLiveHarnessSafetyVersion -cne '2026.08.10.6' -or
+if ($script:SPatchLiveHarnessSafetyVersion -cne '2026.08.10.7' -or
     -not (Test-SPatchPathEqual `
         $script:SPatchLiveHarnessSafetyPath $safetyHelper)) {
     throw 'The exact live harness safety helper was not loaded.'
@@ -454,7 +454,7 @@ while ((Get-Date) -lt $startupDeadline) {
         throw ("The direct unattended benchmark exited during its " +
             "$GameStartupValidationSeconds-second startup validation with " +
             "code $($process.ExitCode). Steam was ready; check the game and " +
-            'SPatch logs for the bootstrap failure.')
+            'SPatch/ReShade logs for the bootstrap failure.')
     }
     if ($null -ne $shell -and $process.MainWindowHandle -ne 0) {
         # Keep asserting foreground ownership through bootstrap. Fast arms can
