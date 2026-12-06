@@ -517,7 +517,7 @@ try {
     }
     $expectedPackageFiles = @(
         'licenses/MinHook-BSD-2-Clause.txt', 'licenses/SMAA-MIT.txt',
-        'README.txt', 'SHA256SUMS.txt', 'SPatch.asi', 'SPatch.ini',
+        'README.md', 'SHA256SUMS.txt', 'SPatch.asi', 'SPatch.ini',
         'THIRD_PARTY_NOTICES.txt')
     $packagePrefix = $packageRoot.TrimEnd([char[]]'\/') +
                      [IO.Path]::DirectorySeparatorChar

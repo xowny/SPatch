@@ -393,7 +393,7 @@ param([Parameter(Mandatory)][string]$GameRoot,
     [IO.File]::Copy($isolatedArtifact, (Join-Path $isolatedPackage 'SPatch.asi'))
     foreach ($payload in @(
             @{ Path = 'SPatch.ini'; Text = "[SPatch]`nConfigVersion=1`n" }
-            @{ Path = 'README.txt'; Text = 'fixture readme' }
+            @{ Path = 'README.md'; Text = 'fixture readme' }
             @{ Path = 'THIRD_PARTY_NOTICES.txt'; Text = 'fixture notices' }
             @{ Path = 'licenses\MinHook-BSD-2-Clause.txt'; Text = 'fixture minhook' }
             @{ Path = 'licenses\SMAA-MIT.txt'; Text = 'fixture smaa' })) {
@@ -404,7 +404,7 @@ param([Parameter(Mandatory)][string]$GameRoot,
     $manifestLines = [Collections.Generic.List[string]]::new()
     foreach ($relative in @(
             'licenses/MinHook-BSD-2-Clause.txt', 'licenses/SMAA-MIT.txt',
-            'README.txt', 'SPatch.asi', 'SPatch.ini',
+            'README.md', 'SPatch.asi', 'SPatch.ini',
             'THIRD_PARTY_NOTICES.txt')) {
         $payloadPath = Join-Path $isolatedPackage $relative.Replace('/', '\')
         $payloadHash = (Get-FileHash -LiteralPath $payloadPath `

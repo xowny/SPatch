@@ -772,7 +772,7 @@ $resolvedNormalTests =
     Get-ResolvedLeafPath -Path $NormalTestsPath -Description 'Normal test executable'
 $resolvedFinalTests =
     Get-ResolvedLeafPath -Path $FinalTestsPath -Description 'Final-policy test executable'
-$readmePath = Get-ResolvedLeafPath -Path (Join-Path $repoRoot 'README.txt') `
+$readmePath = Get-ResolvedLeafPath -Path (Join-Path $repoRoot 'README.md') `
     -Description 'SPatch README'
 $configHeaderPath = Get-ResolvedLeafPath `
     -Path (Join-Path $repoRoot 'src\Config.h') `
@@ -914,7 +914,7 @@ try {
 
     $stagedArtifact = Join-Path $stagingPackage 'SPatch.asi'
     $stagedIni = Join-Path $stagingPackage 'SPatch.ini'
-    $stagedReadme = Join-Path $stagingPackage 'README.txt'
+    $stagedReadme = Join-Path $stagingPackage 'README.md'
     $stagedNotice = Join-Path $stagingPackage 'THIRD_PARTY_NOTICES.txt'
     $stagedMinHookLicense =
         Join-Path $stagingPackage 'licenses\MinHook-BSD-2-Clause.txt'
@@ -1046,7 +1046,7 @@ try {
     $expectedPayload = @(Get-OrdinalSortedStrings @(
         'licenses/MinHook-BSD-2-Clause.txt'
         'licenses/SMAA-MIT.txt'
-        'README.txt'
+        'README.md'
         'SPatch.asi'
         'SPatch.ini'
         'THIRD_PARTY_NOTICES.txt'
